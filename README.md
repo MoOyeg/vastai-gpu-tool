@@ -10,6 +10,59 @@ dollars of rental replaces a pile of estimates.
 
 The sizing and speed arithmetic is written up in [docs/METHOD.md](docs/METHOD.md).
 
+## Quick start
+
+Rent the cheapest box that fits Qwen4 35B, have OpenCode and Cline pointed at
+it, then give a second machine its own way in.
+
+```bash
+uv venv --python 3.11 && uv pip install -e .
+export VAST_API_KEY=...        # https://cloud.vast.ai/manage-keys/
+
+# 1. Rent the cheapest matching offer and wait until the model answers.
+uv run gpuctl up qwen4-35b-a3b --cline --tunnel --ttl 3
+```
+
+```
+rented instance 1234567 (1x RTX PRO 6000 WS) at $1.37/hr
+auto-destroy deadline: 14:31:03
+opencode configured → provider vast-1234567 in ~/.config/opencode/opencode.json
+context 1,048,576 tokens (max output 65,536) — reported by the server
+Cline Plan and Act configured in ~/.cline/data. Reload Cline.
+```
+
+OpenCode is always configured. `--cline` adds Cline's Plan and Act with the
+same endpoint, serving key and token limits. `--tunnel` gives both
+`http://127.0.0.1:8000/v1` over SSH, so the key and your prompts stay off the
+plain-HTTP public port. Five runs in December 2026 took 14 to 34 minutes from
+rent to serving, mostly the image pull and the 57 GB weight download, at
+$1.17 to $1.38 an hour.
+
+```bash
+# 2. Print a base64 one-liner that opens an SSH tunnel from another machine.
+uv run gpuctl share 1234567 --cline
+```
+
+```
+echo H4sIAAAAAAAC…(about 8 KB of base64)…AAA= | base64 --decode | gunzip | bash
+```
+
+Paste that line into a shell on the other machine, with Cline closed. It
+needs only `ssh` there (and `python3` for `--cline`), opens the same
+`http://127.0.0.1:8000/v1`, and configures that machine's Cline. The line is a
+credential: it holds the serving key and a new SSH key that can only forward
+the model port. See [Share with another machine](#share-with-another-machine).
+
+```bash
+# 3. When you are done.
+uv run gpuctl share 1234567 --revoke   # take the shared key back
+uv run gpuctl down 1234567             # stop the meter, restore OpenCode and Cline
+```
+
+`up` stops watching once the model is linked. After that the `--ttl` deadline
+is only enforced while something runs `gpuctl reap --yes`, for example from
+cron every minute.
+
 ## Why it exists
 
 Renting is a metered activity, and the failure mode is not "it didn't work",
@@ -308,6 +361,7 @@ Each recipe is one configuration worth measuring before buying it
 |---|---|---|---|
 | `smoke` | 1× RTX 3090 | Qwen2.5-7B-AWQ | pipeline test, pennies |
 | `qwen3.8-27b` | 2× RTX 5090 | Qwen3.8-27B-FP8 | ~$1.0/hr — frontier reasoning, cheap |
+| `qwen4-35b-a3b` | 1× RTX PRO 6000 96 GB | Qwen4-35B-A3B-FP8 | ~$1.3/hr, 1M-token context, needs the `:qwen4` image — [Quick start](#quick-start) |
 | `mimo-v2.6-pro` | 8× H200 | MiMo-V2.6-Pro-RL | ~$48/hr |
 | `minimax-m3` | 8× H200 | MiniMax-M3 | ~$49/hr |
 | `deepseek-v4.1-flash-max` | 8× H200 | DeepSeek-V4.1-Flash | ~$48/hr, needs a nightly image |

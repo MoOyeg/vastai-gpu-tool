@@ -1,0 +1,32 @@
+# Qwen4 35B-A3B (FP8) — single 96 GB GPU, TP=1.
+# Flags from the official vLLM recipe (hardware=rtx_pro_6000):
+#   https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B
+title = "Qwen4 35B-A3B FP8 — 1x 96 GB, TP=1"
+gpu_name = "RTX PRO 6000 WS"
+num_gpus = 1
+model = "Qwen/Qwen4-35B-A3B-FP8"
+tool_parser = "qwen4"
+image = "vllm/vllm-openai:qwen4"   # needs vLLM >= 0.36, not in :latest
+disk_gb = 130                      # 56 GiB of weights plus the image
+max_dph = 2.00
+min_inet_down = 500
+min_cuda = 13.0
+notes = "The N-gram table (20.5 GB) is offloaded to host RAM, hence the cpu_ram floor. The recipe's VLLM_USE_RUST_FRONTEND=1 is left out: gpuctl has only been used with the Python frontend. Speculative config is passed raw because gpuctl's [speculative] table rejects index_share_for_mtp_iteration, so --no-spec does not disable it."
+vllm_args = [
+  "--trust-remote-code",
+  "--enable-prefix-caching",
+  "--tensor-parallel-size", "1",
+  "--max-model-len", "auto",
+  "--disable-flashinfer-autotune",
+  "--kv-cache-dtype", "nvfp4",
+  "--attention-config.indexer_kv_dtype", "fp8",
+  "--reasoning-parser", "qwen4",
+  "--speculative-config", "'{\"method\":\"mtp\",\"num_speculative_tokens\":3,\"index_share_for_mtp_iteration\":true}'",
+]
+
+[extra_env]
+# First start JIT-compiles kernels and can outlast the default 600s.
+VLLM_ENGINE_READY_TIMEOUT_S = "3600"
+
+[query_extra]
+cpu_ram = { gte = 64000 }          # MB
