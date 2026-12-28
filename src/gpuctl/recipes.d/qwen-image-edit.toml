@@ -1,0 +1,30 @@
+# Qwen-Image-Edit-2511 — instruction-based image editing, Apache-2.0, not gated.
+# Served by vLLM-Omni (`vllm serve ... --omni`) behind /v1/images/edits; use
+# `gpuctl edit <image> "<change>"` once it is serving.
+#
+# Weights are 57.7 GB: a 40.9 GB MMDiT transformer, a 16.6 GB Qwen2.5-VL text
+# encoder and a 0.25 GB VAE (HF file listing, 2026-12-03). The vLLM-Omni recipe
+# measured ~60 GiB peak at 1024x1024 on one card, so 48 GB cards are out and a
+# single 80 GB card is the floor. min_gpu_ram_mb keeps the 40 GB A100 out.
+#
+# Disk: the image is 12.2 GB compressed and roughly twice that extracted, and
+# docker holds both during the pull — plus 57.7 GB of weights.
+#
+# Qwen/Qwen-Image-2.1 also edits (QwenImage21Pipeline, same release) and peaks
+# at ~37 GB, so it fits a 48 GB card — but it is under the non-commercial Qwen
+# Research licence. Override with --model to try it.
+title = "Qwen-Image-Edit-2511 on 1x 80 GB — instruction image editing"
+kind = "image-edit"
+gpu_name = "A100 PCIE"
+num_gpus = 1
+model = "Qwen/Qwen-Image-Edit-2511"
+image = "vllm/vllm-omni:v0.34.0"
+disk_gb = 150
+max_dph = 1.30
+min_gpu_ram_mb = 79000
+min_inet_down = 500
+est_tokps = "n/a (image model)"
+doc_ref = "https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_edit_api/"
+notes = "Alternatives that fit: A100 SXM4, RTX PRO 6000 (96 GB). Edit gpu_name or override with a user recipe."
+# Tiled/sliced VAE decode caps the memory spike on large inputs at no cost in quality.
+vllm_args = ["--vae-use-slicing", "--vae-use-tiling"]

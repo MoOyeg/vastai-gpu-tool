@@ -26,9 +26,11 @@ def test_builtins_load():
         assert r.num_gpus >= 1 and r.model and r.title
 
 
-def test_every_builtin_enables_tool_calling():
+def test_every_builtin_chat_recipe_enables_tool_calling():
     """A server without these flags is unusable to an agent client."""
-    for key, r in recipes.all_recipes().items():
+    chat = {k: r for k, r in recipes.all_recipes().items() if r.is_chat}
+    assert chat
+    for key, r in chat.items():
         assert r.tool_parser, f"{key} has no tool parser"
         onstart = provision.build_onstart(r, port=8000)
         assert "--enable-auto-tool-choice" in onstart, key

@@ -52,6 +52,11 @@ class Deployment:
     notes: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def kind(self) -> str:
+        """recipes.KINDS; records written before the field existed were all chat."""
+        return str(self.notes.get("kind") or "chat")
+
+    @property
     def provider_id(self) -> str:
         return self.opencode_provider or f"vast-{self.instance_id}"
 

@@ -317,8 +317,155 @@ Each recipe is one configuration worth measuring before buying it
 | `build-f` | 4× RTX 3090, TP=4 | Llama-3.3-70B-AWQ | METHOD §8 |
 | `a6000` | 1× RTX A6000 48 GB | Llama-3.3-70B-AWQ | METHOD §3 |
 | `pro6000` | 1× RTX PRO 6000 96 GB | gpt-oss-120b | METHOD §6 |
+| `qwen-image-edit` | 1× A100 80 GB | Qwen-Image-Edit-2511 | [Image editing](#image-editing) |
 
 Override anything: `gpuctl up build-a --model <hf-id> --ttl 1 --max-dph 0.55`.
+
+## Image editing
+
+`qwen-image-edit` serves an image model, not a chat model. It runs
+[vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/) (`vllm serve … --omni`)
+from the `vllm/vllm-omni:v0.34.0` image, and the model answers on
+`/v1/images/edits`.
+
+```bash
+gpuctl up qwen-image-edit --ttl 2
+gpuctl edit photo.png "replace the sky with a sunset"            # → photo.edited.png
+gpuctl edit room.png "put this lamp on the desk" --with lamp.png --seed 7
+```
+
+A recipe declares this with `kind = "image-edit"`. The kind changes four things:
+
+- The onstart script adds `--omni`. vLLM-Omni takes over `vllm serve` only
+  when that flag is on the command line.
+- The box is never linked into opencode, Conductor or `bench`. Those all need
+  a chat model.
+- `tool_parser` and `[speculative]` are rejected when the recipe loads. Both
+  are LLM-only flags that would fail at boot, after the image pull is paid for.
+- `watch` stops at `serving`. TTL enforcement then depends on `gpuctl reap`
+  running somewhere, for example from cron.
+
+Readiness and auth need no special case. vLLM-Omni builds on upstream vLLM's
+`build_app`, so `VLLM_API_KEY` guards every `/v1/*` route. Its own `/v1/models`
+lists the diffusion model as soon as it can take requests. Both were checked in
+the v0.34.0 source (`vllm_omni/entrypoints/openai/api_server.py`).
+
+**Sizing.** The weights are 57.7 GB: a 40.9 GB transformer, a 16.6 GB
+Qwen2.5-VL text encoder and the VAE. The vLLM-Omni recipe measured about
+60 GiB peak at 1024×1024. That rules out 48 GB cards, so the recipe asks for
+one card with at least 79,000 MiB. `Qwen/Qwen-Image-2.1` also edits, and peaks
+at about 37 GB, so it would fit a 48 GB card. It is under the non-commercial
+Qwen Research licence, so it is not the default. Try it with
+`--model Qwen/Qwen-Image-2.1`.
+
+**Measured on 2026-12-03** on 1× A100 PCIE 80 GB in Luxembourg, $1.25/hr:
+
+| metric | value |
+|---|---|
+| rented → serving | 5m51s (8 Gbps host; image pull, then 57.7 GB of weights) |
+| one 1024×1024 edit, 40 steps, CFG 4.0 | 76 s, warm and cold alike |
+| peak VRAM | 54.9 GiB (as reported by the server) |
+| cost per edit | ~$0.026 |
+
+`gpuctl edit` defaults to the model card's settings: 40 steps, true CFG 4.0
+and a blank negative prompt. vLLM-Omni's Qwen pipelines apply CFG only when a
+negative prompt is present. The endpoint takes multipart form data only; a
+JSON body resets the connection. Output is never overwritten: a second run
+writes `photo.edited-2.png`.
+
+## Use a Vast model in Cline
+
+Add `--cline` to configure Cline alongside OpenCode on the machine running
+the extension. This supports the Cline 4.1.30 file layout on Linux and macOS.
+Choose the command that matches where you are in the deployment process.
+
+```bash
+gpuctl up qwen3.8-27b --cline       # rent using a recipe
+gpuctl launch llama70b --cline      # rent using the model planner
+gpuctl watch 1234567 --cline        # wait for an existing rental
+gpuctl link 1234567 --cline         # configure an already serving deployment
+```
+
+Once the chat server answers, gpuctl uses the same endpoint, serving key,
+model ID and token limits for OpenCode and for Cline’s OpenAI Compatible
+provider in both Plan and Act. No background watcher is required. With
+`--no-watch`, run `gpuctl watch ID --cline` later to finish linking.
+
+`gpuctl unlink ID` restores Cline and removes the OpenCode provider while
+leaving the rental running. `gpuctl down ID` also destroys the rental.
+`gpuctl reap` performs the same cleanup when it destroys an expired instance.
+Set `GPUCTL_CLINE_DIR` to override `~/.cline/data`. The deployment remembers
+the directory for cleanup. Only one instance can own the Cline link at a time.
+
+Close Cline before switching providers to avoid concurrent settings writes.
+Reopen it or run **Developer: Reload Window** in VS Code after linking or
+unlinking. Check the selected model before sending repository content.
+The companion reads OpenCode locally and makes no network requests.
+
+### Standalone Cline commands
+
+For a separate Cline installation with access to the OpenCode JSON file,
+`gpuctl-cline watch ID` follows the provider until it changes, disappears,
+or you press Ctrl+C. Alternatively, use `gpuctl-cline link ID` and
+`gpuctl-cline unlink ID` manually. The latter also recovers an interrupted
+restore. These commands accept `--opencode PATH` and `--data-dir PATH`.
+Use either the native flag or a standalone watcher for a given deployment.
+
+The integration updates `globalState.json`, `secrets.json`,
+`settings/providers.json` and `settings/models.json`. It keeps replaced fields
+and serving credentials in a private (0600) `.gpuctl-cline.json` in the data
+directory until unlink. Keep this file private. If you manually change the
+endpoint during a session, re-enter credentials for the new host.
+
+## SSH tunnel
+
+Vast publishes the vLLM port as plain HTTP on a public IP. The serving key,
+your prompts and the replies cross the internet unencrypted, and nothing
+proves a reply came from your box, which matters for an agent that runs the
+tool calls it is sent. `--tunnel` sends that traffic over SSH instead.
+
+```bash
+gpuctl up qwen3.8-27b --tunnel --cline   # tunnel from the start
+gpuctl launch llama70b --tunnel          # same, using the model planner
+gpuctl watch 1234567 --tunnel            # an existing rental, serving or not
+gpuctl link 1234567 --tunnel             # move a serving deployment onto one
+```
+
+OpenCode gets `http://127.0.0.1:8000/v1` as its `baseURL`. So does Cline, if
+`--cline` is given or Cline is already linked to that deployment. The local
+port is the container port when it is free, otherwise any free port.
+
+- **The key stays off the public port.** `up --tunnel` and `launch --tunnel`
+  record the choice at rent time and the tunnel opens as soon as the container
+  has sshd, so the first readiness probe already goes through it. From then on
+  `ps`, `watch`, `bench` and `link` all use the tunnel. `watch --tunnel` or
+  `link --tunnel` on a deployment that was already probed publicly cannot take
+  that back.
+- **It outlives the command.** A detached supervisor (`python -m
+  gpuctl.tunnel`) holds the connection and reconnects when it drops. Killing
+  the ssh process on a live box, it was forwarding again in 7 seconds. It
+  exits once the deployment is no longer tracked.
+- **No fallback.** If the tunnel is down, nothing is probed: `ps` shows
+  `ssh tunnel is down` and `gpuctl link ID` reopens it and rewrites both
+  clients. A box that has already served is not called stalled meanwhile.
+- **`unlink`, `down` and `reap` close it.** After `unlink`, a plain
+  `gpuctl link` goes back to the public address.
+
+Once chosen, the tunnel sticks: a later `watch` or `link` uses it without the
+flag, so `up --tunnel --no-watch` works. `watch --tunnel` on a deployment that
+is already linked at its public address links it again at the local one.
+
+**SSH keys.** Vast installs your account's keys at rent time, but that key is
+often on another machine. When the box refuses every key this machine offers,
+gpuctl attaches a local public key (`id_ed25519`, `id_ecdsa` or `id_rsa`, in
+that order) to that one instance, not to the account, and sends it without its
+comment. Set `GPUCTL_SSH_KEY` to a private key to choose which one.
+
+**What it does not fix.** The public port stays open on Vast's side, guarded
+only by the serving key. The host key is trusted on first use and pinned per
+deployment in gpuctl's state directory; nothing verifies it the first time.
+On hosts without a direct SSH port the connection runs through Vast's SSH
+proxy. And the machine's operator can read everything on the box either way.
 
 ## How the opencode wiring works
 
@@ -389,7 +536,10 @@ isn't plain JSON is refused rather than rewritten.
 | `provision.py` | offer search, port/env mapping, vLLM onstart script |
 | `track.py` | phase state machine, cost accounting, link/unlink |
 | `health.py` | `/v1/models` readiness probe |
+| `images.py` | `/v1/images/edits` client for image-edit recipes |
 | `opencode.py` | safe merge into opencode's config |
+| `cline.py` | Cline provider and model settings, backup and restoration |
+| `tunnel.py` | SSH tunnel to the box: supervisor, key attach, localhost endpoint |
 | `conductor.py` | comment-preserving edits to Conductor's settings.toml |
 | `state.py` | local record of intent: TTL, serving key, what we edited |
 

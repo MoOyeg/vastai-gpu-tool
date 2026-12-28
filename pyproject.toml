@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 gpuctl = "gpuctl.cli:main"
+gpuctl-cline = "gpuctl.cline:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

@@ -16,8 +16,11 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import cline as cline_mod
 from . import conductor as conductor_mod
+from . import images as images_mod
 from . import speculative as spec_mod
+from . import tunnel as tunnel_mod
 from . import ledger as ledger_mod
 from . import models as model_mod, opencode, planner, provision, recipes as recipe_mod, state
 from .config import (
@@ -32,8 +35,8 @@ from .config import (
 from .health import completion_smoke
 from .state import Deployment
 from .track import (
-    PHASE_STYLE, Phase, link_conductor, link_opencode, set_opencode_default,
-    snapshot, unlink_conductor, unlink_opencode,
+    PHASE_STYLE, Phase, Snapshot, link_cline, link_conductor, link_opencode, set_opencode_default,
+    snapshot, unlink_cline, unlink_conductor, unlink_opencode,
 )
 from .recipes import BUILTIN_DIRNAME as BUILTIN_DIR
 from .vast import VastClient, VastError, normalize_gpu_name, ssh_target
@@ -360,13 +363,19 @@ def launch(
     yes: bool = typer.Option(False, "--yes", "-y"),
     watch_after: bool = typer.Option(True, "--watch/--no-watch"),
     set_default: bool = typer.Option(False, "--set-default"),
+    cline: bool = typer.Option(False, "--cline", help="also configure Cline Plan and Act once serving"),
     conductor: bool = typer.Option(False, "--conductor", help="also set Conductor's default model once serving"),
     on_stall: str = typer.Option("warn", "--on-stall", help="what to do if it hangs: warn | destroy"),
     spec: Optional[str] = typer.Option(None, "--spec", help=_SPEC_HELP),
     spec_model: Optional[str] = typer.Option(None, "--spec-model", help="draft checkpoint for --spec"),
+    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
     spec_tokens: Optional[int] = typer.Option(None, "--spec-tokens", help="tokens to draft per step"),
 ) -> None:
     """Launch any catalogue model on the cheapest hardware that fits it."""
+    if tunnel:
+        _check_tunnel()
+    if cline:
+        _check_cline()
     try:
         m = model_mod.get(model)
     except KeyError as exc:
@@ -427,12 +436,15 @@ def launch(
         except VastError as exc:
             _fail(str(exc))
 
+    if tunnel:
+        tunnel_mod.want(dep)   # before the first probe; see `up`
     state.save(dep)
     console.print(f"[green]rented[/] instance [bold]{dep.instance_id}[/] at {_money(dep.dph_at_launch)}/hr")
     if watch_after:
-        _watch_loop(dep, interval=10.0, set_default=set_default, reap=True, conductor=conductor, on_stall=on_stall)
+        _watch_loop(dep, interval=10.0, set_default=set_default, reap=True,
+                    conductor=conductor, cline=cline, on_stall=on_stall)
     else:
-        console.print(f"[dim]track it with:[/] gpuctl watch {dep.instance_id}")
+        console.print(f"[dim]track it with:[/] gpuctl watch {dep.instance_id}{' --cline' if cline else ''}")
 
 
 # ------------------------------------------------------------ offer picker
@@ -643,7 +655,9 @@ def up(
     yes: bool = typer.Option(False, "--yes", "-y", help="skip the spend confirmation"),
     watch_after: bool = typer.Option(True, "--watch/--no-watch", help="track until it is serving"),
     set_default: bool = typer.Option(False, "--set-default", help="make this opencode's default model"),
+    cline: bool = typer.Option(False, "--cline", help="also configure Cline Plan and Act once serving"),
     conductor: bool = typer.Option(False, "--conductor", help="also set Conductor's default model once serving"),
+    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
     on_stall: str = typer.Option("warn", "--on-stall", help="what to do if it hangs: warn | destroy"),
     spec: Optional[str] = typer.Option(None, "--spec", help=_SPEC_HELP),
     spec_model: Optional[str] = typer.Option(None, "--spec-model", help="draft checkpoint for --spec"),
@@ -655,6 +669,12 @@ def up(
         r = recipe_mod.get(recipe)
     except (KeyError, recipe_mod.RecipeError) as exc:
         _fail(str(exc))
+    if tunnel:
+        _check_tunnel()
+    if cline:
+        if r.kind != "chat":
+            _fail("--cline requires a chat model")
+        _check_cline()
     if model:
         r = dataclasses.replace(r, model=model)
     r = dataclasses.replace(r, speculative=_resolve_spec(
@@ -701,6 +721,8 @@ def up(
         plan.add_row("hardware", f"{s['gpu']}  ({s['geo']})")
         plan.add_row("offer", f"{s['id']}  rel {s['reliability'] * 100:.1f}%  net ↓{s['inet_down']:.0f} Mbps")
         plan.add_row("model", r.model)
+        if not r.is_chat:
+            plan.add_row("kind", f"[cyan]{r.kind}[/]  [dim](vLLM-Omni; not linked into opencode)[/]")
         if r.image != recipe_mod.Recipe.image:
             plan.add_row("image", f"[yellow]{r.image}[/]  [dim](not the default)[/]")
         if r.extra_env:
@@ -728,6 +750,10 @@ def up(
         except VastError as exc:
             _fail(str(exc))
 
+    if tunnel:
+        # Recorded before the first probe, so the serving key never goes to the
+        # public port: a later `watch` honours it without being told again.
+        tunnel_mod.want(dep)
     state.save(dep)
     console.print(
         f"[green]rented[/] instance [bold]{dep.instance_id}[/] "
@@ -737,9 +763,10 @@ def up(
         console.print(f"[dim]auto-destroy deadline: {time.strftime('%H:%M:%S', time.localtime(dep.deadline))}[/]")
 
     if watch_after:
-        _watch_loop(dep, interval=10.0, set_default=set_default, reap=True, conductor=conductor, on_stall=on_stall)
+        _watch_loop(dep, interval=10.0, set_default=set_default, reap=True,
+                    conductor=conductor, cline=cline, on_stall=on_stall)
     else:
-        console.print(f"[dim]track it with:[/] gpuctl watch {dep.instance_id}")
+        console.print(f"[dim]track it with:[/] gpuctl watch {dep.instance_id}{' --cline' if cline else ''}")
 
 
 # ------------------------------------------------------------------ ps / watch
@@ -805,27 +832,66 @@ def ps(
 
 
 def _watch_loop(dep: Deployment, *, interval: float, set_default: bool, reap: bool,
-                conductor: bool = False, on_stall: str = "warn") -> None:
+                conductor: bool = False, cline: bool = False, tunnel: bool = False,
+                on_stall: str = "warn") -> None:
     """Poll until the box is serving, then wire it into opencode."""
+    if cline and dep.kind != "chat":
+        _fail("--cline requires a chat model")
+    if tunnel and not tunnel_mod.wanted(dep):
+        _check_tunnel()
+        tunnel_mod.want(dep)
+        state.save(dep)
     config_path = opencode.target_path()
     linked = False
+    ready_image = False
+    tunnel_failed = ""
     with _client() as c, Live(console=console, refresh_per_second=4) as live:
         while True:
             fresh = state.find(dep.instance_id) or dep
             snap = snapshot(c, fresh)
 
+            tunnel_wait = ""
+            if snap.tunnel_down:
+                # The container is up, so sshd should be. Until the tunnel is,
+                # nothing probes the server.
+                try:
+                    _open_tunnel(c, fresh, snap.instance)
+                    snap = snapshot(c, fresh)
+                except tunnel_mod.TunnelError as exc:
+                    if exc.fatal:
+                        tunnel_failed = str(exc)
+                        break
+                    tunnel_wait = str(exc)
+
             body = _status_table([snap])
             hint = ""
             if snap.phase is Phase.LOADING:
                 hint = "Vast is pulling the image — first boot on a cold host is the slow part."
+            elif tunnel_wait:
+                hint = f"waiting for the ssh tunnel: {tunnel_wait}"
             elif snap.phase is Phase.RUNNING:
                 hint = f"container up; vLLM is downloading/loading {fresh.model}."
             elif snap.phase in (Phase.SERVING, Phase.LINKED):
                 hint = f"endpoint: {snap.endpoint}"
             live.update(Panel(body, title=f"watching {dep.instance_id}", subtitle=hint, border_style="cyan"))
 
-            if snap.phase is Phase.SERVING and not linked:
-                result = link_opencode(snap, config_path=config_path, set_default=set_default)
+            # Linked, but at an address the clients no longer have: a tunnel was
+            # asked for after linking, or came back on another local port.
+            moved = (snap.phase is Phase.LINKED and bool(snap.endpoint)
+                     and fresh.endpoint != snap.endpoint)
+
+            if snap.phase is Phase.LINKED and not moved:
+                if cline:
+                    _apply_cline(snap)
+                break
+
+            if snap.phase is Phase.SERVING and fresh.kind != "chat":
+                ready_image = True
+                break
+
+            if (snap.phase is Phase.SERVING or moved) and not linked:
+                target = Path(fresh.opencode_target) if moved and fresh.opencode_target else config_path
+                result = link_opencode(snap, config_path=target, set_default=set_default)
                 linked = True
                 live.update(Panel(_status_table([snapshot(c, state.find(dep.instance_id) or fresh)]),
                                   title=f"watching {dep.instance_id}", border_style="green"))
@@ -838,6 +904,8 @@ def _watch_loop(dep: Deployment, *, interval: float, set_default: bool, reap: bo
                     console.print(f"[dim]backup: {result.backup}[/]")
                 if set_default:
                     console.print("[dim]set as opencode's default model.[/]")
+                if cline or fresh.notes.get("cline_target"):
+                    _apply_cline(snap)
                 if conductor:
                     _apply_conductor(state.find(dep.instance_id) or fresh)
                 break
@@ -870,6 +938,29 @@ def _watch_loop(dep: Deployment, *, interval: float, set_default: bool, reap: bo
 
             time.sleep(interval)
 
+    if tunnel_failed:
+        err.print(f"[bold red]ssh tunnel failed:[/] {tunnel_failed}")
+        err.print(f"[yellow]Instance {dep.instance_id} is still running and billing.[/] "
+                  f"Fix the key and run `gpuctl watch {dep.instance_id}`, or stop it with "
+                  f"`gpuctl down {dep.instance_id}`.")
+        raise typer.Exit(1)
+
+    if ready_image:
+        deadline = ""
+        if dep.ttl_hours > 0:
+            deadline = (f"\nAuto-destroy is due at "
+                        f"{time.strftime('%H:%M', time.localtime(dep.deadline))}, but only "
+                        f"while something runs [bold]gpuctl reap[/] — watch has exited.")
+        console.print(
+            Panel(
+                f"Edit an image:\n\n"
+                f"  [bold]gpuctl edit photo.png \"make the sky a sunset\" --on {dep.instance_id}[/]\n\n"
+                f"Not linked into opencode: this is an {dep.kind} model.\n"
+                f"When you are done: [bold]gpuctl down {dep.instance_id}[/]{deadline}",
+                title="ready", border_style="green",
+            )
+        )
+
     if linked:
         d = state.find(dep.instance_id)
         model_id = (d.notes.get("linked_model_id") if d else None) or dep.served_name
@@ -890,12 +981,69 @@ def watch(
     interval: float = typer.Option(10.0, "--interval", "-i", help="poll seconds"),
     set_default: bool = typer.Option(False, "--set-default"),
     reap: bool = typer.Option(True, "--reap/--no-reap", help="auto-destroy at the TTL deadline"),
+    cline: bool = typer.Option(False, "--cline", help="also configure Cline Plan and Act once serving"),
     conductor: bool = typer.Option(False, "--conductor", help="also set Conductor's default model once serving"),
+    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
     on_stall: str = typer.Option("warn", "--on-stall", help="what to do if it hangs: warn | destroy"),
 ) -> None:
     """Track a deployment until it serves, then configure opencode."""
     _watch_loop(_need(ref), interval=interval, set_default=set_default, reap=reap,
-                conductor=conductor, on_stall=on_stall)
+                conductor=conductor, cline=cline, tunnel=tunnel, on_stall=on_stall)
+
+
+def _check_tunnel() -> None:
+    """Fail before any money is spent if this machine cannot open a tunnel."""
+    if not shutil.which("ssh"):
+        _fail("--tunnel needs `ssh` on PATH")
+
+
+def _open_tunnel(client: VastClient, dep: Deployment, inst: Optional[dict[str, Any]] = None) -> str:
+    """Open the deployment's ssh tunnel, or confirm it is up. Returns the local URL."""
+    inst = inst or client.get_instance(dep.instance_id)
+    target = ssh_target(inst) if inst else None
+    if not target:
+        raise tunnel_mod.TunnelError("no ssh endpoint yet — the instance is probably still loading")
+
+    def attach(public_key: str) -> None:
+        try:
+            client.attach_ssh_key(dep.instance_id, public_key)
+        except VastError as exc:
+            raise tunnel_mod.TunnelError(str(exc), fatal=True) from None
+        found = tunnel_mod.public_key()
+        console.print(f"[dim]the box refused this machine's SSH keys; attached "
+                      f"{found[0] if found else 'a local public key'} to instance "
+                      f"{dep.instance_id} (this instance only).[/]")
+
+    return tunnel_mod.ensure(dep, target[0], target[1], attach=attach)
+
+
+def _check_cline() -> None:
+    """Catch incompatible files and conflicting links before renting."""
+    root = cline_mod.data_dir()
+    if (root / cline_mod.BACKUP).exists():
+        _fail("Cline already has a gpuctl link. Unlink it before renting with --cline.")
+    try:
+        cline_mod.documents(root)
+    except (ValueError, OSError) as exc:
+        _fail(f"Cannot configure Cline: {exc}")
+
+
+def _apply_cline(snap: Snapshot) -> None:
+    try:
+        root = link_cline(snap)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        _fail(f"Could not configure Cline: {exc}. Instance {snap.dep.instance_id} is still "
+              f"running. Stop it with gpuctl down {snap.dep.instance_id}.")
+    console.print(f"[green]Cline Plan and Act configured[/] in {root}. Reload Cline.")
+
+
+def _restore_cline(dep: Deployment) -> None:
+    try:
+        if unlink_cline(dep):
+            console.print("[green]Restored Cline settings.[/] Reload Cline.")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        err.print(f"[yellow]Could not restore Cline:[/] {exc}. Retry with "
+                  f"gpuctl-cline unlink {dep.instance_id} --data-dir {dep.notes.get('cline_target')}")
 
 
 # ------------------------------------------------------------- conductor
@@ -1029,11 +1177,24 @@ def link(
     set_default: bool = typer.Option(False, "--set-default"),
     config: Optional[str] = typer.Option(None, "--config", help="opencode config to edit"),
     project: bool = typer.Option(False, "--project", help="write ./opencode.json instead of the global config"),
+    cline: bool = typer.Option(False, "--cline", help="also configure Cline Plan and Act once serving"),
     conductor: bool = typer.Option(False, "--conductor", help="also set Conductor's default model"),
+    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
 ) -> None:
     """Write a serving deployment into opencode's config now."""
     dep = _need(ref)
+    if dep.kind != "chat":
+        _fail(f"instance {dep.instance_id} serves an {dep.kind} model; opencode needs a chat "
+              f"model. Use `gpuctl edit` instead.")
     with _client() as c:
+        # A deployment that already has a tunnel keeps it: a plain `link` must
+        # not quietly write the public address back into the clients.
+        if tunnel or tunnel_mod.wanted(dep):
+            try:
+                url = _open_tunnel(c, dep)
+            except tunnel_mod.TunnelError as exc:
+                _fail(f"ssh tunnel: {exc}")
+            console.print(f"[green]ssh tunnel[/] {url} → instance {dep.instance_id}")
         snap = snapshot(c, dep)
     if snap.phase not in (Phase.SERVING, Phase.LINKED):
         _fail(f"instance {dep.instance_id} is '{snap.phase.value}', not serving yet ({snap.detail}).")
@@ -1044,18 +1205,25 @@ def link(
     _report_context(dep.instance_id)
     if result.backup:
         console.print(f"[dim]backup: {result.backup}[/]")
+    # Cline that is already linked to this deployment follows the address too,
+    # so the two clients never disagree about where the server is.
+    if cline or dep.notes.get("cline_target"):
+        _apply_cline(snap)
     if conductor:
         _apply_conductor(state.find(dep.instance_id) or dep)
 
 
 @app.command()
 def unlink(ref: Optional[str] = typer.Argument(None)) -> None:
-    """Remove a deployment's provider block from opencode's config."""
+    """Remove the OpenCode provider, restore linked Cline settings, close any tunnel."""
     dep = _need(ref)
+    _restore_cline(dep)
     if unlink_opencode(dep):
         console.print(f"[green]unlinked[/] {dep.provider_id} from {dep.opencode_target}")
     else:
         console.print("[dim]nothing to unlink.[/]")
+    if tunnel_mod.stop(dep):
+        console.print("[dim]closed the ssh tunnel.[/]")
 
 
 @app.command()
@@ -1301,7 +1469,9 @@ def _destroy(client: VastClient, dep: Deployment, reason: str = "manual") -> Non
         client.destroy_instance(dep.instance_id)
     except VastError as exc:
         err.print(f"[yellow]destroy call failed:[/] {exc}")
+    _restore_cline(dep)
     unlink_opencode(dep)
+    tunnel_mod.stop(dep)
     # Never leave Conductor pointing at a destroyed instance.
     try:
         if unlink_conductor(dep):
@@ -1318,7 +1488,7 @@ def down(
     all_: bool = typer.Option(False, "--all", help="destroy every tracked deployment"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
-    """Destroy an instance and remove it from opencode."""
+    """Destroy an instance and restore linked client settings."""
     targets = state.load_all() if all_ else [_need(ref)]
     if not targets:
         console.print("[dim]nothing to destroy.[/]")
@@ -1415,6 +1585,50 @@ def _delta_token(delta: dict[str, Any]) -> tuple[str, bool] | None:
 
 
 @app.command()
+def edit(
+    image: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True,
+                                 help="the image to edit"),
+    prompt: str = typer.Argument(..., help="the change to make, in plain words"),
+    ref: Optional[str] = typer.Option(None, "--on", help="instance id or recipe key (default: the only one)"),
+    out: Optional[Path] = typer.Option(None, "--out", "-o",
+                                       help="output file (default: <image>.edited.png, never overwritten)"),
+    also: list[Path] = typer.Option([], "--with", exists=True, dir_okay=False,
+                                    help="extra reference image; repeat for more (the server takes up to 4 in all)"),
+    steps: int = typer.Option(images_mod.DEFAULT_STEPS, "--steps", help="denoising steps; fewer is faster and rougher"),
+    cfg: float = typer.Option(images_mod.DEFAULT_TRUE_CFG, "--cfg", help="true CFG scale; 1 turns CFG off"),
+    negative: str = typer.Option(images_mod.DEFAULT_NEGATIVE, "--negative", help="what to steer away from"),
+    seed: Optional[int] = typer.Option(None, "--seed", help="fix for a repeatable result"),
+    size: str = typer.Option("auto", "--size", help="WIDTHxHEIGHT, or auto to follow the input"),
+) -> None:
+    """Edit an image on a serving image-edit deployment."""
+    dep = _need(ref)
+    if dep.kind == "chat":
+        _fail(f"instance {dep.instance_id} serves a chat model ({dep.model}). "
+              f"Start an image model first, e.g. `gpuctl up qwen-image-edit`.")
+    with _client() as c:
+        snap = snapshot(c, dep)
+    if snap.phase is not Phase.SERVING or not snap.endpoint:
+        _fail(f"instance {dep.instance_id} is '{snap.phase.value}', not serving "
+              f"({snap.detail or snap.status_msg}).")
+
+    inputs = [image, *also]
+    target = images_mod.output_path(image, out)
+    console.print(f"[dim]editing {', '.join(str(p) for p in inputs)} on {dep.instance_id} "
+                  f"({dep.gpu_label}) — {steps} steps…[/]")
+    try:
+        result = images_mod.edit(
+            snap.endpoint, dep.serve_key, inputs, prompt,
+            steps=steps, true_cfg=cfg, negative=negative, seed=seed, size=size,
+        )
+    except images_mod.ImageEditError as exc:
+        _fail(f"edit failed: {exc}")
+    target.write_bytes(result.image)
+    peak = result.peak_memory_mb
+    extra = f", peak {peak / 1024:.1f} GiB VRAM" if peak else ""
+    console.print(f"[green]wrote[/] {target}  [dim]({result.seconds:.1f}s{extra})[/]")
+
+
+@app.command()
 def bench(
     ref: Optional[str] = typer.Argument(None),
     prompt: str = typer.Option(
@@ -1429,6 +1643,9 @@ def bench(
     import httpx
 
     dep = _need(ref)
+    if dep.kind != "chat":
+        _fail(f"instance {dep.instance_id} serves an {dep.kind} model, which has no tok/s. "
+              f"`gpuctl edit` reports seconds per image instead.")
     with _client() as c:
         snap = snapshot(c, dep)
     if snap.phase not in (Phase.SERVING, Phase.LINKED) or not snap.endpoint:

@@ -32,6 +32,11 @@ BUILTIN_DIRNAME = "recipes.d"
 USER_RECIPES_DIR = CONFIG_DIR / "recipes"
 ENV_VAR = "GPUCTL_RECIPES_DIR"
 
+# What the server does. `chat` is an LLM behind /v1/chat/completions, wired into
+# opencode. `image-edit` is a diffusion model served by vLLM-Omni behind
+# /v1/images/edits: no tool parser, no speculative decoding, nothing to link.
+KINDS = ("chat", "image-edit")
+
 
 class RecipeError(RuntimeError):
     """A recipe file is missing a required field or carries an unknown one."""
@@ -66,7 +71,17 @@ class Recipe:
     extra_env: dict[str, Any] = field(default_factory=dict)
     # Speculative decoding, from a [speculative] table in the recipe file.
     speculative: Speculative | None = None
+    kind: str = "chat"      # one of KINDS
     source: str = ""        # where this recipe was loaded from, for provenance
+
+    @property
+    def is_chat(self) -> bool:
+        return self.kind == "chat"
+
+    @property
+    def omni_args(self) -> list[str]:
+        """vLLM-Omni switches `vllm serve` into diffusion mode on this flag."""
+        return [] if self.is_chat else ["--omni"]
 
     @property
     def tool_args(self) -> list[str]:
@@ -116,7 +131,7 @@ _SUGAR = {"model_key"}
 _INT_FIELDS = {"num_gpus", "disk_gb", "min_inet_down", "min_gpu_ram_mb"}
 _FLOAT_FIELDS = {"max_dph", "min_cuda", "min_reliability"}
 _STR_FIELDS = {"title", "gpu_name", "model", "est_tokps", "doc_ref", "notes",
-               "tool_parser", "image"}
+               "tool_parser", "image", "kind"}
 
 
 def _coerce(name: str, value: Any, source: str) -> Any:
@@ -221,6 +236,16 @@ def _from_mapping(key: str, data: dict[str, Any], source: str) -> Recipe:
         raise RecipeError(f"{source}: max_dph must be greater than 0")
     if "min_reliability" in data and not 0.0 <= data["min_reliability"] <= 1.0:
         raise RecipeError(f"{source}: min_reliability must be a fraction between 0 and 1")
+    kind = data.get("kind", "chat")
+    if kind not in KINDS:
+        raise RecipeError(f"{source}: kind must be one of {list(KINDS)}, got {kind!r}")
+    if kind != "chat":
+        # Both would be passed straight to vllm serve and rejected at boot,
+        # after the box has already billed for the image pull.
+        if data.get("tool_parser"):
+            raise RecipeError(f"{source}: a {kind} recipe cannot set tool_parser")
+        if speculative is not None:
+            raise RecipeError(f"{source}: a {kind} recipe cannot set [speculative]")
 
     missing = [f for f in _REQUIRED if not data.get(f)]
     if missing:

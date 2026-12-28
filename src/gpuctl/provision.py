@@ -74,6 +74,7 @@ def build_onstart(recipe: Recipe, *, port: int, extra_args: list[str] | None = N
     """
     args = [
         "vllm", "serve", recipe.model,
+        *recipe.omni_args,
         "--host", "0.0.0.0",
         "--port", str(port),
         "--served-model-name", recipe.served_name,
@@ -156,5 +157,6 @@ def launch(
             "doc_ref": recipe.doc_ref,
             "disk_gb": disk_gb,
             "image": image,
+            "kind": recipe.kind,
         },
     )

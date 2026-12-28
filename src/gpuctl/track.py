@@ -4,9 +4,10 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
-from . import opencode
+from . import cline, opencode, tunnel
 from .health import Probe, probe
 from .state import Deployment, save
 from .vast import VastClient, endpoint_for
@@ -163,6 +164,7 @@ class Snapshot:
     detail: str
     cost: float
     stalled_for: float = 0.0   # seconds without observable progress
+    tunnel_down: bool = False  # tunnelled deployment whose tunnel is not up
 
     @property
     def actual_status(self) -> str:
@@ -190,6 +192,10 @@ def snapshot(
     """
     snap = _observe(client, dep, deep=deep)
     if not detect_stall:
+        return snap
+    if snap.tunnel_down and dep.served_at:
+        # We cannot see the server, but that is our tunnel's fault: a box that
+        # has served is not called stalled because we stopped looking at it.
         return snap
 
     limit = STALL_AFTER.get(snap.phase)
@@ -308,6 +314,16 @@ def _observe(client: VastClient, dep: Deployment, *, deep: bool = True) -> Snaps
     if not endpoint:
         return Snapshot(dep, Phase.RUNNING, inst, None, None, "waiting for port mapping", cost)
 
+    if tunnel.wanted(dep):
+        # Everything that carries the serving key goes through the tunnel, so
+        # with the tunnel down there is no probe at all rather than a fallback
+        # to the public port. `snap.endpoint` is what callers should talk to.
+        endpoint = tunnel.local_url(dep)
+        if not endpoint:
+            return Snapshot(dep, Phase.RUNNING, inst, None, None,
+                            "ssh tunnel is down — `gpuctl link` reopens it", cost,
+                            tunnel_down=True)
+
     if not deep:
         return Snapshot(dep, Phase.RUNNING, inst, endpoint, None, "container up", cost)
 
@@ -324,17 +340,14 @@ def _observe(client: VastClient, dep: Deployment, *, deep: bool = True) -> Snaps
     return Snapshot(dep, Phase.RUNNING, inst, endpoint, p, detail, cost)
 
 
-def link_opencode(
-    snap: Snapshot,
-    *,
-    config_path,
-    set_default: bool,
-    context_len: int | None = None,
-) -> opencode.LinkResult:
-    """Write the serving instance into opencode's provider map."""
+def _serving_provider(
+    snap: Snapshot, context_len: int | None = None,
+) -> tuple[dict[str, Any], str, ContextChoice]:
+    """Build the same provider from a live probe for both coding clients."""
     dep = snap.dep
     if not snap.endpoint:
-        raise RuntimeError("cannot link: no public endpoint yet")
+        raise RuntimeError("cannot link: the ssh tunnel is down" if snap.tunnel_down
+                           else "cannot link: no public endpoint yet")
 
     model_id = (snap.probe.best_model if snap.probe else None) or dep.served_name
     if context_len:
@@ -351,6 +364,41 @@ def link_opencode(
         context_len=choice.tokens,
         max_output=choice.output,
     )
+    return block, model_id, choice
+
+
+def link_cline(snap: Snapshot) -> Path:
+    dep = snap.dep
+    if dep.kind != "chat" or snap.phase not in (Phase.SERVING, Phase.LINKED):
+        raise ValueError("Cline requires a serving chat deployment")
+    block, _, _ = _serving_provider(snap)
+    root = Path(dep.notes["cline_target"]) if dep.notes.get("cline_target") else cline.data_dir()
+    cline.link(root, dep.provider_id, block, refresh=bool(dep.notes.get("cline_target")))
+    dep.notes["cline_target"] = str(root)
+    save(dep)
+    return root
+
+
+def unlink_cline(dep: Deployment) -> bool:
+    target = dep.notes.get("cline_target")
+    if not target:
+        return False
+    restored = cline.unlink(Path(target), dep.provider_id)
+    del dep.notes["cline_target"]
+    save(dep)
+    return restored
+
+
+def link_opencode(
+    snap: Snapshot,
+    *,
+    config_path,
+    set_default: bool,
+    context_len: int | None = None,
+) -> opencode.LinkResult:
+    """Write the serving instance into opencode's provider map."""
+    dep = snap.dep
+    block, model_id, choice = _serving_provider(snap, context_len)
     result = opencode.link(
         path=config_path,
         provider_id=dep.provider_id,

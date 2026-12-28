@@ -189,6 +189,12 @@ class VastClient:
             raise VastError(f"Rental succeeded but no instance id came back: {data}")
         return int(contract)
 
+    def attach_ssh_key(self, instance_id: int, public_key: str) -> None:
+        """Authorise a public key on one running instance (not the account)."""
+        data = self._request("POST", f"/instances/{instance_id}/ssh/", json={"ssh_key": public_key})
+        if not data.get("success", False):
+            raise VastError(f"Vast refused the SSH key: {str(data.get('msg') or data)[:200]}")
+
     def list_instances(self) -> list[dict[str, Any]]:
         # /api/v0/instances/ was retired (HTTP 410); listing lives on v1 now.
         # Single-instance GET, create, destroy and logs are still v0.
