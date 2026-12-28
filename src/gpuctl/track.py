@@ -367,6 +367,12 @@ def _serving_provider(
     return block, model_id, choice
 
 
+def serving_provider(snap: Snapshot) -> tuple[dict[str, Any], str]:
+    """The provider block both clients are given, and its model id."""
+    block, model_id, _ = _serving_provider(snap)
+    return block, model_id
+
+
 def link_cline(snap: Snapshot) -> Path:
     dep = snap.dep
     if dep.kind != "chat" or snap.phase not in (Phase.SERVING, Phase.LINKED):

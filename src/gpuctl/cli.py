@@ -20,6 +20,7 @@ from . import cline as cline_mod
 from . import conductor as conductor_mod
 from . import images as images_mod
 from . import speculative as spec_mod
+from . import share as share_mod
 from . import tunnel as tunnel_mod
 from . import ledger as ledger_mod
 from . import models as model_mod, opencode, planner, provision, recipes as recipe_mod, state
@@ -35,8 +36,8 @@ from .config import (
 from .health import completion_smoke
 from .state import Deployment
 from .track import (
-    PHASE_STYLE, Phase, Snapshot, link_cline, link_conductor, link_opencode, set_opencode_default,
-    snapshot, unlink_cline, unlink_conductor, unlink_opencode,
+    PHASE_STYLE, Phase, Snapshot, link_cline, link_conductor, link_opencode, serving_provider,
+    set_opencode_default, snapshot, unlink_cline, unlink_conductor, unlink_opencode,
 )
 from .recipes import BUILTIN_DIRNAME as BUILTIN_DIR
 from .vast import VastClient, VastError, normalize_gpu_name, ssh_target
@@ -1224,6 +1225,85 @@ def unlink(ref: Optional[str] = typer.Argument(None)) -> None:
         console.print("[dim]nothing to unlink.[/]")
     if tunnel_mod.stop(dep):
         console.print("[dim]closed the ssh tunnel.[/]")
+
+
+@app.command()
+def share(
+    ref: Optional[str] = typer.Argument(None),
+    cline: bool = typer.Option(False, "--cline", help="the command also configures Cline Plan and Act on the other machine"),
+    local_port: Optional[int] = typer.Option(None, "--local-port", min=1, max=65535, help="port on the other machine (default: the vLLM port)"),
+    script: bool = typer.Option(False, "--script", help="print the readable script instead of the one-line command"),
+    revoke: bool = typer.Option(False, "--revoke", help="detach every key `share` has handed out for this deployment"),
+) -> None:
+    """Print a command that lets another machine use this deployment over its own SSH tunnel."""
+    dep = _need(ref)
+    if revoke:
+        shares = dep.notes.get(share_mod.NOTE) or []
+        kept = []
+        with _client() as c:
+            for entry in shares:
+                try:
+                    c.detach_ssh_key(dep.instance_id, entry["key_id"])
+                except (VastError, KeyError, TypeError) as exc:
+                    kept.append(entry)
+                    err.print(f"[yellow]could not detach a shared key:[/] {exc}")
+        if kept:
+            dep.notes[share_mod.NOTE] = kept
+        else:
+            dep.notes.pop(share_mod.NOTE, None)
+        state.save(dep)
+        if kept:
+            _fail(f"{len(kept)} shared key(s) are still attached to instance {dep.instance_id}.")
+        console.print(f"[green]revoked[/] {len(shares)} shared key(s) on instance {dep.instance_id}. "
+                      "Vast removes them from the box within a minute; a tunnel that is "
+                      "already open stays up until it drops.")
+        console.print("[dim]The serving key is unchanged: it still opens the instance's public "
+                      "port until the instance is destroyed.[/]")
+        return
+    if dep.kind != "chat":
+        _fail(f"instance {dep.instance_id} serves an {dep.kind} model; `share` hands out a chat endpoint.")
+    with _client() as c:
+        inst = c.get_instance(dep.instance_id)
+        if not inst:
+            _fail(f"instance {dep.instance_id} is not on the account any more.")
+        target = ssh_target(inst)
+        if not target:
+            _fail("no ssh endpoint yet — the instance is probably still loading.")
+        snap = snapshot(c, dep)
+        if snap.phase not in (Phase.SERVING, Phase.LINKED):
+            _fail(f"instance {dep.instance_id} is '{snap.phase.value}', not serving yet ({snap.detail}).")
+        try:
+            block, model_id = serving_provider(snap)
+            private_key, public_key = share_mod.new_keypair()
+            c.attach_ssh_key(dep.instance_id, share_mod.authorized_key(public_key, dep.port))
+            key_id = next((k.get("id") for k in c.instance_ssh_keys(dep.instance_id)
+                           if public_key in str(k.get("public_key") or "")), None)
+        except (share_mod.ShareError, VastError, RuntimeError) as exc:
+            _fail(str(exc))
+    host, port = target
+    try:
+        text = share_mod.build_script(
+            instance_id=dep.instance_id, label=dep.gpu_label or dep.recipe,
+            ssh_host=host, ssh_port=port, remote_port=dep.port,
+            local_port=local_port or dep.port, private_key=private_key,
+            known_hosts=share_mod.host_keys(tunnel_mod.known_hosts_path(dep.instance_id), host, port),
+            block=block, model_id=model_id, with_cline=cline,
+        )
+    except share_mod.ShareError as exc:
+        _fail(str(exc))
+    dep.notes.setdefault(share_mod.NOTE, []).append(
+        {"key_id": key_id, "created_at": time.time(), "cline": cline})
+    state.save(dep)
+    # The command goes to stdout alone, so it can be piped: the rest is stderr.
+    typer.echo(text if script else share_mod.one_liner(text))
+    err.print(f"[green]shared[/] instance {dep.instance_id} ({model_id}). Run the command above on "
+              f"the other machine{', with Cline closed' if cline else ''}.")
+    err.print("[yellow]It contains credentials:[/] a new SSH key that can only forward port "
+              f"{dep.port} of this instance, and the serving key. Send it over a private channel.")
+    err.print(f"[dim]It stops working when the instance is destroyed, or after "
+              f"`gpuctl share {dep.instance_id} --revoke`.[/]")
+    if key_id is None:
+        err.print("[yellow]Vast did not list the new key, so --revoke cannot remove it.[/]")
 
 
 @app.command()

@@ -10,9 +10,13 @@ Endpoints and payload shapes here were read off the official `vastai` SDK
     DELETE /instances/{id}/              destroy
     PUT    /instances/request_logs/{id}/ ask for logs         -> {"result_url": ...}
     GET    /gpu_names/unique/            canonical GPU names
+    POST   /instances/{id}/ssh/          authorise a key on one instance
+    GET    /instances/{id}/ssh/          keys on one instance -> {"ssh_keys": "<json>"}
+    DELETE /instances/{id}/ssh/{key_id}/ remove one of them
 """
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
@@ -194,6 +198,22 @@ class VastClient:
         data = self._request("POST", f"/instances/{instance_id}/ssh/", json={"ssh_key": public_key})
         if not data.get("success", False):
             raise VastError(f"Vast refused the SSH key: {str(data.get('msg') or data)[:200]}")
+
+    def instance_ssh_keys(self, instance_id: int) -> list[dict[str, Any]]:
+        """Keys authorised on one instance: `id`, `public_key` (options included)."""
+        keys = self._request("GET", f"/instances/{instance_id}/ssh/").get("ssh_keys") or []
+        if isinstance(keys, str):     # Vast sends this list as a JSON string
+            try:
+                keys = json.loads(keys)
+            except ValueError:
+                return []
+        return [k for k in keys if isinstance(k, dict)]
+
+    def detach_ssh_key(self, instance_id: int, key_id: int) -> None:
+        """Remove one key from one instance. Vast rewrites authorized_keys."""
+        data = self._request("DELETE", f"/instances/{instance_id}/ssh/{key_id}/")
+        if not data.get("success", False):
+            raise VastError(f"Vast kept the SSH key: {str(data.get('msg') or data)[:200]}")
 
     def list_instances(self) -> list[dict[str, Any]]:
         # /api/v0/instances/ was retired (HTTP 410); listing lives on v1 now.

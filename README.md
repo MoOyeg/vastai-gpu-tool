@@ -467,6 +467,54 @@ deployment in gpuctl's state directory; nothing verifies it the first time.
 On hosts without a direct SSH port the connection runs through Vast's SSH
 proxy. And the machine's operator can read everything on the box either way.
 
+## Share with another machine
+
+`gpuctl share` prints one command that gives another machine its own tunnel
+to a serving deployment. That machine needs `ssh` and nothing else: no
+gpuctl, no Vast account, no key of its own.
+
+```bash
+gpuctl share 1234567                   # one line to paste on the other machine
+gpuctl share 1234567 --cline           # ...which also configures Cline there
+gpuctl share 1234567 --cline --script | ssh laptop bash    # or run it there directly
+gpuctl share 1234567 --revoke          # take every shared key back
+```
+
+Run there, the command opens `http://127.0.0.1:8000/v1` and prints the model
+id. With `--cline` it also points Cline's Plan and Act at it, using the same
+code as `gpuctl-cline` (so it needs `python3`, and Cline should be closed while
+it runs). Everything lands in `~/.gpuctl-share/<id>/` on that machine:
+
+```bash
+GPUCTL_LOCAL_PORT=8001 <the command>   # port 8000 is taken there
+~/.gpuctl-share/1234567/share up       # reopen the tunnel after it drops
+~/.gpuctl-share/1234567/share down     # close it, restore Cline, remove the files
+```
+
+`--local-port` sets the default port at the time the command is generated.
+`--script` prints the readable script instead of the gzip+base64 one-liner.
+
+- **The command is a credential.** It carries a new SSH private key and the
+  serving key. Send it over a private channel. It goes to stdout alone, the
+  notes go to stderr, so it can be piped or redirected to a `0600` file.
+- **The key can only forward the model port.** Each `share` mints a fresh
+  ed25519 key and attaches it to that one instance with
+  `restrict,port-forwarding,permitopen="localhost:8000",command="/bin/false"`.
+  Checked on a live box: the tunnel works, while a remote command, a shell and
+  a forward to any other port are refused. This machine's own key never leaves.
+- **The host key travels with it.** The other machine gets the host key this
+  machine's tunnel pinned (or one fetched with `ssh-keyscan` when there is no
+  tunnel) and connects with `StrictHostKeyChecking=yes`.
+- **It ends with the instance.** `down` and `reap` destroy the box and the key
+  with it. `--revoke` detaches the shared keys sooner: Vast rewrites the box's
+  `authorized_keys` within a minute, and a tunnel that is already open stays up
+  until it drops.
+- **`--revoke` does not change the serving key.** That key still opens the
+  instance's public port (see [SSH tunnel](#ssh-tunnel)), so someone who was given the command can
+  keep using the model over plain HTTP until the instance is destroyed.
+- **No supervisor on the other side.** The tunnel is a single backgrounded
+  `ssh`; if it drops, `share up` reopens it.
+
 ## How the opencode wiring works
 
 opencode's provider schema takes an `npm` adapter plus a `baseURL`, which is
@@ -539,6 +587,7 @@ isn't plain JSON is refused rather than rewritten.
 | `images.py` | `/v1/images/edits` client for image-edit recipes |
 | `opencode.py` | safe merge into opencode's config |
 | `cline.py` | Cline provider and model settings, backup and restoration |
+| `share.py` | The command `gpuctl share` prints: restricted key, tunnel and Cline setup for another machine |
 | `tunnel.py` | SSH tunnel to the box: supervisor, key attach, localhost endpoint |
 | `conductor.py` | comment-preserving edits to Conductor's settings.toml |
 | `state.py` | local record of intent: TTL, serving key, what we edited |
