@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""A stand-in for sshd, for tests that exercise the gateway's bookkeeping.
+
+It accepts what the gateway asks of the real one (`-t -f FILE` to check a
+configuration, `-D -e -f FILE` to run), writes the pid file the configuration
+names, and listens nowhere. Tests that need SSH to actually work use the real
+sshd and live in test_share_sshd.py.
+"""
+import os
+import signal
+import sys
+import time
+
+# The gateway recognises its sshd by process name, as `ps` shows it.
+with open("/proc/self/comm", "w") as handle:
+    handle.write("sshd")
+
+args = sys.argv[1:]
+config = args[args.index("-f") + 1]
+settings = {}
+with open(config) as handle:
+    for line in handle:
+        parts = line.split(None, 1)
+        if len(parts) == 2 and not line.startswith("#"):
+            settings.setdefault(parts[0], parts[1].strip())
+for needed in ("Port", "HostKey", "PidFile", "AuthorizedKeysFile", "PermitOpen", "ForceCommand"):
+    if needed not in settings:
+        sys.exit("sshd: missing %s" % needed)
+if os.environ.get("FAKE_SSHD_REJECT"):
+    sys.exit("%s: line 1: Bad configuration option: Nope" % config)
+if "-t" in args:
+    sys.exit(0)
+with open(settings["PidFile"], "w") as handle:
+    handle.write(str(os.getpid()))
+home = os.path.dirname(settings["PidFile"])
+signal.signal(signal.SIGTERM, lambda *_: (os.unlink(settings["PidFile"]), os._exit(0)))
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+done = 0
+while True:
+    # A test asks for a "connection" by adding a line "<gateway port> <token>" to
+    # fake_sessions. Each becomes a child of this process, as a real session is
+    # of the real sshd, holding one request open at the gateway.
+    try:
+        with open(os.path.join(home, "fake_sessions")) as handle:
+            wanted = handle.read().splitlines()
+    except OSError:
+        wanted = []
+    for line in wanted[done:]:
+        port, token = line.split()
+        if os.fork() == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", int(port))
+            conn.request("GET", "/v1/slow", headers={"Authorization": "Bearer " + token})
+            with open(os.path.join(home, "fake_session.%s.pid" % token), "w") as handle:
+                handle.write(str(os.getpid()))
+            time.sleep(3600)
+            os._exit(0)
+    done = len(wanted)
+    time.sleep(0.1)

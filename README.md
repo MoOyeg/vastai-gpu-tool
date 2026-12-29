@@ -20,7 +20,7 @@ uv venv --python 3.11 && uv pip install -e .
 export VAST_API_KEY=...        # https://cloud.vast.ai/manage-keys/
 
 # 1. Rent the cheapest matching offer and wait until the model answers.
-uv run gpuctl up qwen4-35b-a3b --cline --tunnel --ttl 3
+uv run gpuctl up qwen4-35b-a3b --cline --ttl 3
 ```
 
 ```
@@ -32,31 +32,29 @@ Cline Plan and Act configured in ~/.cline/data. Reload Cline.
 ```
 
 OpenCode is always configured. `--cline` adds Cline's Plan and Act with the
-same endpoint, serving key and token limits. `--tunnel` gives both
-`http://127.0.0.1:8000/v1` over SSH, so the key and your prompts stay off the
-plain-HTTP public port. Five runs in December 2026 took 14 to 34 minutes from
-rent to serving, mostly the image pull and the 57 GB weight download, at
-$1.17 to $1.38 an hour.
+same endpoint, serving key and token limits. Both get
+`http://127.0.0.1:8000/v1`: the model server listens only on the box's
+loopback and is reached through an SSH tunnel, so no model port is published.
+Five runs in December 2026 took 14 to 34 minutes from rent to serving, mostly
+the image pull and the 57 GB weight download, at $1.17 to $1.38 an hour.
 
 ```bash
-# 2. Print a base64 one-liner that opens an SSH tunnel from another machine.
-uv run gpuctl share 1234567 --cline
+# 2. Give a second machine its own access for eight hours.
+uv run gpuctl share 1234567 --name laptop --to laptop --cline
 ```
 
-```
-echo H4sIAAAAAAAC…(about 8 KB of base64)…AAA= | base64 --decode | gunzip | bash
-```
-
-Paste that line into a shell on the other machine, with Cline closed. It
-needs only `ssh` there (and `python3` for `--cline`), opens the same
-`http://127.0.0.1:8000/v1`, and configures that machine's Cline. The line is a
-credential: it holds the serving key and a new SSH key that can only forward
-the model port. See [Share with another machine](#share-with-another-machine).
+`--to` runs the setup on that ssh host directly, with Cline closed there. It
+needs only `ssh` on that machine (and `python3` for `--cline`), opens the same
+`http://127.0.0.1:8000/v1`, and configures its Cline. The share has an SSH key
+and a model token of its own, neither of them yours, and both stop working
+when it expires or is revoked. Without `--to`, `share` prints one line to
+paste instead. Sharing has passed local tests only so far: see
+[Share with another machine](#share-with-another-machine).
 
 ```bash
 # 3. When you are done.
-uv run gpuctl share 1234567 --revoke   # take the shared key back
-uv run gpuctl down 1234567             # stop the meter, restore OpenCode and Cline
+uv run gpuctl share 1234567 --revoke laptop   # end that share now
+uv run gpuctl down 1234567                    # stop the meter, restore OpenCode and Cline
 ```
 
 `up` stops watching once the model is linked. After that the `--ttl` deadline
@@ -473,41 +471,33 @@ endpoint during a session, re-enter credentials for the new host.
 
 ## SSH tunnel
 
-Vast publishes the vLLM port as plain HTTP on a public IP. The serving key,
-your prompts and the replies cross the internet unencrypted, and nothing
-proves a reply came from your box, which matters for an agent that runs the
-tool calls it is sent. `--tunnel` sends that traffic over SSH instead.
+vLLM speaks plain HTTP, so gpuctl does not put it on the internet. The server
+binds `127.0.0.1` inside the container, no port is requested for it, and this
+machine reaches it through an SSH tunnel. `up` and `launch` do this for every
+rental; `--tunnel` is still accepted and changes nothing.
 
 ```bash
-gpuctl up qwen3.8-27b --tunnel --cline   # tunnel from the start
-gpuctl launch llama70b --tunnel          # same, using the model planner
-gpuctl watch 1234567 --tunnel            # an existing rental, serving or not
-gpuctl link 1234567 --tunnel             # move a serving deployment onto one
+gpuctl up qwen3.8-27b --cline     # the tunnel opens as soon as the container has sshd
+gpuctl watch 1234567              # reopens a tunnel that is down, then follows the deployment
+gpuctl link 1234567               # same, and rewrites OpenCode (and Cline, if it is linked)
 ```
 
 OpenCode gets `http://127.0.0.1:8000/v1` as its `baseURL`. So does Cline, if
 `--cline` is given or Cline is already linked to that deployment. The local
 port is the container port when it is free, otherwise any free port.
 
-- **The key stays off the public port.** `up --tunnel` and `launch --tunnel`
-  record the choice at rent time and the tunnel opens as soon as the container
-  has sshd, so the first readiness probe already goes through it. From then on
-  `ps`, `watch`, `bench` and `link` all use the tunnel. `watch --tunnel` or
-  `link --tunnel` on a deployment that was already probed publicly cannot take
-  that back.
+- **Nothing is probed over the network.** The first readiness probe, `ps`,
+  `watch`, `bench` and `link` all go through the tunnel.
 - **It outlives the command.** A detached supervisor (`python -m
   gpuctl.tunnel`) holds the connection and reconnects when it drops. Killing
   the ssh process on a live box, it was forwarding again in 7 seconds. It
   exits once the deployment is no longer tracked.
 - **No fallback.** If the tunnel is down, nothing is probed: `ps` shows
-  `ssh tunnel is down` and `gpuctl link ID` reopens it and rewrites both
-  clients. A box that has already served is not called stalled meanwhile.
-- **`unlink`, `down` and `reap` close it.** After `unlink`, a plain
-  `gpuctl link` goes back to the public address.
-
-Once chosen, the tunnel sticks: a later `watch` or `link` uses it without the
-flag, so `up --tunnel --no-watch` works. `watch --tunnel` on a deployment that
-is already linked at its public address links it again at the local one.
+  `ssh tunnel is down`, and `gpuctl watch ID` or `gpuctl link ID` reopens it.
+  A box that has already served is not called stalled meanwhile.
+- **`unlink`, `down` and `reap` close it.** `unlink` keeps the pinned host
+  key, so a later `link` reaches the same box or nothing. `down` and `reap`
+  drop the pin with the instance.
 
 **SSH keys.** Vast installs your account's keys at rent time, but that key is
 often on another machine. When the box refuses every key this machine offers,
@@ -515,29 +505,61 @@ gpuctl attaches a local public key (`id_ed25519`, `id_ecdsa` or `id_rsa`, in
 that order) to that one instance, not to the account, and sends it without its
 comment. Set `GPUCTL_SSH_KEY` to a private key to choose which one.
 
-**What it does not fix.** The public port stays open on Vast's side, guarded
-only by the serving key. The host key is trusted on first use and pinned per
-deployment in gpuctl's state directory; nothing verifies it the first time.
-On hosts without a direct SSH port the connection runs through Vast's SSH
-proxy. And the machine's operator can read everything on the box either way.
+**Host key.** The onstart script prints the box's SSH host keys into the
+container log, on lines marked `[gpuctl] hostkey`. Before the first connection
+gpuctl reads that log through Vast's API and pins those keys in a
+per-deployment `known_hosts` in its state directory, so ssh runs with
+`StrictHostKeyChecking=yes` from the first packet:
+
+```
+ssh host key pinned from the instance's own log, read through Vast's API: ssh-ed25519 SHA256:…
+```
+
+Only the first such lines of a log seen from its beginning count, fetched
+over HTTPS: they are written before the model server exists, so nothing a
+request gets logged can add a key. If the log has no such lines yet, or has
+grown past the 4,000 lines gpuctl asks for, it falls back to trust on first
+use and says so in yellow, with the fingerprint; `GPUCTL_HOST_KEY=first-use` chooses
+that outright. Either way the key is pinned from then on, `ssh-keyscan` is
+never used, and a different key later stops the connection and prints the
+pinned fingerprints. gpuctl never replaces a pin by itself.
+
+**What it does not fix.** The log check trusts Vast's API and log storage. It
+guards against someone on the network path, not against Vast or the machine's
+operator, who can read everything on the box either way. On hosts without a
+direct SSH port the connection runs through Vast's SSH proxy.
 
 ## Share with another machine
 
-`gpuctl share` prints one command that gives another machine its own tunnel
-to a serving deployment. That machine needs `ssh` and nothing else: no
-gpuctl, no Vast account, no key of its own.
+`gpuctl share` gives another machine its own way to a serving deployment.
+That machine needs `ssh` and nothing else: no gpuctl, no Vast account, no key
+of its own.
+
+> **Status.** This design passes the local test suite and has passed its live
+> acceptance plan on rented instances (2026-12-29: the full plan by hand on
+> one RTX 3090 host, then the automated part on a second rental). Two
+> rentals of one recipe are not every host:
+> [docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) lists what that run
+> covered, what it found, and what it did not exercise.
 
 ```bash
-gpuctl share 1234567                   # one line to paste on the other machine
-gpuctl share 1234567 --cline           # ...which also configures Cline there
-gpuctl share 1234567 --cline --script | ssh laptop bash    # or run it there directly
-gpuctl share 1234567 --revoke          # take every shared key back
+gpuctl share 1234567 --name laptop --ttl 8h          # one line to paste on the other machine
+gpuctl share 1234567 --name laptop --to laptop --cline   # or install it there over ssh
+gpuctl share 1234567 --name desktop --ttl 7d --output ./share.sh   # or a 0600 file
+gpuctl share 1234567 --list                          # id, name, created, expires, status, last used
+gpuctl share 1234567 --list --json
+gpuctl share 1234567 --status                        # health of sharing on this box; changes nothing
+gpuctl share 1234567 --revoke laptop                 # by name or id
+gpuctl share 1234567 --revoke-all                    # plain --revoke still means this
+gpuctl share 1234567 --rotate laptop                 # revoke it and issue a replacement
 ```
 
-Run there, the command opens `http://127.0.0.1:8000/v1` and prints the model
-id. With `--cline` it also points Cline's Plan and Act at it, using the same
-code as `gpuctl-cline` (so it needs `python3`, and Cline should be closed while
-it runs). Everything lands in `~/.gpuctl-share/<id>/` on that machine:
+Run on the other machine, the command opens `http://127.0.0.1:8000/v1` and
+prints the model id. With `--cline` it also points Cline's Plan and Act at it,
+using the same code as `gpuctl-cline` (so it needs `python3`, and Cline should
+be closed while it runs). Everything lands in `~/.gpuctl-share/<id>/` there,
+directory `0700`, files `0600`. One home directory holds one share per
+instance: running a second script for the same instance replaces the first.
 
 ```bash
 GPUCTL_LOCAL_PORT=8001 <the command>   # port 8000 is taken there
@@ -545,29 +567,235 @@ GPUCTL_LOCAL_PORT=8001 <the command>   # port 8000 is taken there
 ~/.gpuctl-share/1234567/share down     # close it, restore Cline, remove the files
 ```
 
-`--local-port` sets the default port at the time the command is generated.
-`--script` prints the readable script instead of the gzip+base64 one-liner.
+`--local-port` sets the default port when the command is generated. A share
+lasts 8 hours unless `--ttl` says otherwise (`30m`, `8h`, `7d`; one minute to
+a year); `--no-expiry` makes it last until revoked. `--max-concurrent`,
+`--rpm` and `--max-requests` limit what one share may ask of the model; with
+no `--max-concurrent`, a share may have 32 requests in flight.
 
-- **The command is a credential.** It carries a new SSH private key and the
-  serving key. Send it over a private channel. It goes to stdout alone, the
-  notes go to stderr, so it can be piped or redirected to a `0600` file.
-- **The key can only forward the model port.** Each `share` mints a fresh
-  ed25519 key and attaches it to that one instance with
-  `restrict,port-forwarding,permitopen="localhost:8000",command="/bin/false"`.
-  Checked on a live box: the tunnel works, while a remote command, a shell and
-  a forward to any other port are refused. This machine's own key never leaves.
-- **The host key travels with it.** The other machine gets the host key this
-  machine's tunnel pinned (or one fetched with `ssh-keyscan` when there is no
-  tunnel) and connects with `StrictHostKeyChecking=yes`.
-- **It ends with the instance.** `down` and `reap` destroy the box and the key
-  with it. `--revoke` detaches the shared keys sooner: Vast rewrites the box's
-  `authorized_keys` within a minute, and a tunnel that is already open stays up
-  until it drops.
-- **`--revoke` does not change the serving key.** That key still opens the
-  instance's public port (see [SSH tunnel](#ssh-tunnel)), so someone who was given the command can
-  keep using the model over plain HTTP until the instance is destroyed.
-- **No supervisor on the other side.** The tunnel is a single backgrounded
-  `ssh`; if it drops, `share up` reopens it.
+### Security model
+
+Each share is two credentials made for it alone, and neither is yours:
+
+- **An ed25519 SSH key** that is accepted by one sshd, which gpuctl runs on
+  the box for shares only. It can open one forward, to the gateway's port. It
+  cannot run a command, forward to anything else, or make the box listen on a
+  port or a Unix socket.
+- **A random token** (`gps-…`, 256 bits). The box stores only its SHA-256.
+  This machine stores neither the token nor the private key after handing
+  them over.
+
+Three things run on the box, all unpublished except the last:
+
+| | listens on | reachable from outside |
+|---|---|---|
+| vLLM | `127.0.0.1:8000` | no |
+| the gateway, `gate.py` | `127.0.0.1:8001` | no |
+| the share sshd | `0.0.0.0:8003`, only while a tunnel share is live | yes, at the port Vast maps to it |
+
+The gateway is one standard-library Python file that `share` copies to
+`/opt/gpuctl` the first time. It accepts only `/v1/` paths, checks the token,
+the expiry and the limits on every request, and forwards to vLLM with your
+serving key, which never leaves the box.
+
+**Your own access is not involved.** The share sshd is a second process with
+its own configuration, host key and key file, all in `/opt/gpuctl`. gpuctl
+does not read or write the container's `sshd_config` or root's
+`authorized_keys` for a share, does not signal the sshd you connect to, and
+does not attach a share's key at Vast. A share's key is not accepted by your
+sshd, and your key is not accepted by the share sshd. Why this was chosen over
+editing the container's sshd is in
+[docs/GATEWAY.md](docs/GATEWAY.md#decision-a-dedicated-sshd-for-shares).
+
+The share's script carries the share sshd's host key, and the other machine
+connects with `StrictHostKeyChecking=yes` against that and nothing else.
+This machine learns that key from the box over its own ssh session, so it is
+as trustworthy as that session: `share` prints the fingerprint and says
+whether your connection was checked against the Vast log or only trusted on
+first use.
+
+Checked against a local OpenSSH 8.7 server, not on a rented box: the tunnel
+works; a remote command, a TTY, a forward to the model port or to any other
+port, `localhost:8001` in place of `127.0.0.1:8001`, a listening TCP port and
+a Unix socket on the box are all refused; and revoking a share ends its
+connection while leaving another share's and the owner's running. The same
+checks passed against OpenSSH 9.6 on a rented instance.
+
+### Handing the command over
+
+The command is a credential until it expires. In order of preference:
+
+- **`--to HOST`** runs it on an ssh host of yours over ssh's stdin. Nothing is
+  printed, written here, or put in an argument list or a shell history.
+- **`--output FILE`** writes the script to a new `0600` file, atomically, and
+  refuses to overwrite. Copy it over a private channel, run `bash FILE`, then
+  delete both copies.
+- **Printing** (the default one-liner, or `--script` for the readable form)
+  puts it in your terminal scrollback, and pasting it puts it in that shell's
+  history. gpuctl says so. The command goes to stdout alone and every note to
+  stderr, so it can be piped.
+
+If delivery fails or is interrupted, the share is revoked before the error is
+reported. Tokens and keys are kept out of error messages and tracebacks.
+
+### Expiry and revocation
+
+Both happen on the box and need nothing from Vast.
+
+**Expiry** is enforced with the box's clock, whether or not this machine is
+on. The deadline is stored in UTC beside the token hash, so a restarted
+gateway or container still knows it. Within about a second of it the gateway
+refuses the token, cuts the share's open requests, takes its key out of the
+share sshd's key file and ends its SSH connection. The next `gpuctl share`
+command or `gpuctl reap` marks it expired in this machine's records.
+
+**`--revoke`** is one request to the gateway. It reports a share revoked only
+after the box has answered that the token is revoked and the key is out of
+the key file; open requests and the share's SSH connection are cut in the
+same step. Other shares and your own tunnel are not touched. If the box
+cannot be reached or cannot finish, the command says which, exits 1 and
+leaves the share listed as `revoking`; running it again finishes the job, and
+revoking twice is harmless. When the last tunnel share ends, the share sshd
+stops and nothing listens on its port. `down` and `reap` end every share with
+the instance.
+
+The revocation report shows interrupted requests per share and the total
+SSH sessions ended on the instance once. With `--json`, the total is in
+the top-level `ssh_sessions_ended` field.
+
+`--list` asks the box, so it shows what the gateway will actually honour,
+including a share this machine has lost track of. It never shows a token,
+key or hash. Events (created, delivered, first use, expired, revoked) go to
+`share-audit.log` in gpuctl's state directory and to `/opt/gpuctl/audit.log`
+on the box, both `0600`, with ids, names and counts only.
+
+### Checking on it
+
+`gpuctl share ID --status` reads and reports; it attaches no key, installs
+nothing, starts nothing and writes nothing, here or on the box.
+
+```
+$ gpuctl share 1234567 --status
+┌───────────────────────┬─────────────────────────────────────────────────────────────────┐
+│ gateway               │ running, protocol 1, build 97605a184461a38d                     │
+│ share sshd            │ running                                                         │
+│ in use now            │ 1 ssh connection(s), 0 request(s) in flight                     │
+│ shares on the box     │ 2 active, 1 expired, 3 revoked                                  │
+│ shares recorded here  │ 2 active, 1 expired, 3 revoked                                  │
+│ pending revocations   │ none                                                            │
+│ records match the box │ yes                                                             │
+│ rental                │ model on loopback: yes; share port: yes; public port: no        │
+│ legacy                │ 0 share(s) holding your serving key, 0 with the SSH key removed │
+└───────────────────────┴─────────────────────────────────────────────────────────────────┘
+nothing needs attention.
+```
+
+It exits 1 and lists what needs attention when something does: the gateway
+installed but not running, an unreadable share table, a live share on the box
+that this machine has no record of (or the reverse), a revocation still
+pending, a gateway build that differs from this gpuctl, clock skew, a rental
+that cannot take tunnel shares, or shares from before the gateway. `--json`
+gives the same as data. It never prints a token, a hash, a key or your
+serving key.
+
+### A public endpoint (experimental)
+
+For a client that cannot run ssh, rent with one extra port and share that:
+
+```bash
+gpuctl up qwen3.8-27b --public                # also publishes a port for the gateway's TLS listener
+gpuctl share 1234567 --public --name ci --ttl 2h
+```
+
+The gateway serves HTTPS there with a self-signed certificate made for the
+instance's address, and takes share tokens only; vLLM stays on loopback. The
+share's script writes the URL, the token and the certificate to
+`~/.gpuctl-share/<id>/` and shows how to pass the certificate to curl, Node
+(`NODE_EXTRA_CA_CERTS`) and Python (`SSL_CERT_FILE`). `--cline` does not apply.
+
+This mode is outside what this release supports. It needs `openssl` on this
+machine; every client has to be told to trust that one certificate file; the
+certificate lasts 90 days and there is no command to renew it; and the port
+is open to the internet with a token as the only barrier, served by a small
+HTTP server that was not built for hostile networks. It is tested on loopback
+only. Prefer the tunnel. The reasoning, and what removing it would cost, is
+in [docs/GATEWAY.md](docs/GATEWAY.md#public-https-mode-scope).
+
+### Moving from the earlier version
+
+- **New rentals need nothing.** `--tunnel` can be dropped from commands. Each
+  rental now asks Vast for one port, for the share sshd.
+- **A rental made before this version cannot issue new shares.** It has no
+  port for the share sshd, and a port cannot be added to a running instance.
+  `share` says so before touching the box; `--list`, `--status` and
+  `--revoke` still work on it. Rent again to share.
+- **A rental from before the model was bound to loopback** also keeps vLLM
+  on a public plain-HTTP port until it is destroyed. `--status` says so.
+- **A share made before the gateway** carries your serving key. It is listed
+  as `legacy`. `--revoke` removes its SSH key (at Vast and in root's
+  `authorized_keys`: the one case where gpuctl touches either for a share)
+  and then reports the revocation incomplete while that serving key still
+  opens a public port: `gpuctl down ID` is the only way to end it.
+- **Scripts that parsed `share` output** still get the command alone on
+  stdout. `share --revoke` with no value and `share --revoke ID` keep their
+  old meaning: every share.
+- **Two machines managing one instance** should run the same gpuctl: each
+  installs its own copy of the gateway when it changes a share. See
+  [docs/GATEWAY.md](docs/GATEWAY.md#versions-and-compatibility).
+
+### When something goes wrong
+
+Start with `gpuctl share ID --status`.
+
+| what you see | what to do |
+|---|---|
+| `the SSH host key offered at … is not the one …` | Do not connect. If you know the box was rebuilt, `gpuctl down ID` and rent again; the pin is never replaced in place. |
+| `ssh host key trusted on first use` | The Vast log had no host keys when gpuctl looked. Before sharing, compare the printed fingerprint with the box's own: `gpuctl logs ID -n 4000 \| grep hostkey` lists its public keys, and `ssh-keygen -lf FILE` turns one into a fingerprint. |
+| `has no port for share connections` | The rental predates share ports. Rent a new instance to share it. |
+| `asked for a share port, but Vast lists no mapping for it yet` | The instance is still starting. Try again in a moment. |
+| `the box cannot take tunnel shares: …` | The share sshd's configuration was refused, or there is no `sshd` or `ssh-keygen` on the box; the reason follows the colon. Nothing was created. |
+| `the share sshd did not start (see /opt/gpuctl/sshd.log)` | Read that log over `gpuctl ssh ID`. The share was withdrawn. |
+| `not revoked … box: not reached` | The box did not answer, so nothing changed there. Run the same command again, or `gpuctl down ID`. |
+| a share stuck in `revoking` | `gpuctl share ID --revoke NAME` again; it names what is still pending. |
+| `--status`: `installed but not running` | Shares fail closed while the gateway is down. Any `share` command that changes something starts it; the onstart script does after a container restart. |
+| `unreadable share table replaced` | The gateway's table on the box was damaged, so every share on it had already stopped. Issue new shares. |
+| the other machine: `the key was refused` | The share expired or was revoked. Issue a new one, or `--rotate NAME`. |
+| the other machine: `nothing on the instance is accepting shares` | Every tunnel share has ended, or the instance was restarted or destroyed. `--status` tells which. |
+| the other machine cannot connect after the instance was restarted | Vast may have given it a new address or port. `--rotate NAME` issues a script with the current one. |
+
+### What it does not do
+
+- The machine's operator, and Vast, can read the model's traffic and the
+  box's files. A share does not change that.
+- A recipient can use the model up to the share's limits and can pass the
+  command on. Limits count requests, not tokens.
+- **The share port is on the internet** while a tunnel share is live. What
+  answers there is OpenSSH, accepting only keys of live shares. Anyone can
+  open connections to it; sshd's own `MaxStartups` and `LoginGraceTime` bound
+  that and do not prevent it.
+- **A share's address is fixed when it is made.** If Vast gives the instance
+  a new IP or remaps the port after a restart, scripts already handed out
+  cannot reconnect, and `--rotate` is the way back.
+- Ending a share's SSH connection relies on three things on the box: `/proc`,
+  sshd running one process per connection, and the line sshd writes to its
+  log when a key logs in (`Accepted publickey … SHA256:…`), which is how the
+  gateway knows whose connection is whose. Where one of them does not hold,
+  the token and key are still revoked and the connection can reach only a
+  gateway that refuses it, but it stays open until it drops or the last
+  tunnel share ends.
+- Anyone who can reach the gateway can occupy its connections: a share's
+  open SSH session on loopback, anyone at all on a `--public` port. Unfinished
+  requests are dropped after 20 seconds and each listener takes 256
+  connections, which bounds the harm and does not prevent it.
+- Expiry follows the box's clock. `share` warns when it differs from this
+  machine's by more than two minutes.
+- The first host key check is only as good as Vast's API, or as trust on
+  first use when the log is empty.
+- No supervisor runs on the other machine: if its tunnel drops, `share up`
+  reopens it.
+- Two gpuctl commands that change the *same* field of a deployment at the
+  same moment: the later one wins that field. Share records, and everything
+  either command did not change, are kept.
 
 ## How the opencode wiring works
 
@@ -581,7 +809,7 @@ linked instance shows up as:
     "npm": "@ai-sdk/openai-compatible",
     "name": "Vast 2x RTX 3090 (1234567)",
     "options": {
-      "baseURL": "http://1.2.3.4:40021/v1",
+      "baseURL": "http://127.0.0.1:8000/v1",
       "apiKey": "sk-vast-…",
       "headerTimeout": 900000,
       "chunkTimeout": 300000
@@ -641,10 +869,15 @@ isn't plain JSON is refused rather than rewritten.
 | `images.py` | `/v1/images/edits` client for image-edit recipes |
 | `opencode.py` | safe merge into opencode's config |
 | `cline.py` | Cline provider and model settings, backup and restoration |
-| `share.py` | The command `gpuctl share` prints: restricted key, tunnel and Cline setup for another machine |
-| `tunnel.py` | SSH tunnel to the box: supervisor, key attach, localhost endpoint |
+| `share.py` | `gpuctl share` on this machine: share records, the script handed over, revocation, `--status` |
+| `gate.py` | The gateway `share` runs on the box: token check, expiry, limits, the share sshd, session cut-off |
+| `tunnel.py` | The owner's SSH to the box: tunnel supervisor, key attach, host key pinning, localhost endpoint |
 | `conductor.py` | comment-preserving edits to Conductor's settings.toml |
-| `state.py` | local record of intent: TTL, serving key, what we edited |
+| `state.py` | local record of intent: TTL, serving key, what we edited; the one locked, merging writer of `deployments.json` |
+
+How the sharing parts fit together, with a diagram, the protocol between this
+machine and the box and what must stay compatible:
+[docs/GATEWAY.md](docs/GATEWAY.md).
 
 ## Measured results (2026-09-10)
 
@@ -786,19 +1019,33 @@ committed defaults instead of your personal ones.
 ## Tests
 
 ```bash
-uv run --group dev pytest        # 64 tests, no network, ~0.15s
+uv run --group dev pytest              # unit + local integration: 457 tests, about 4 minutes
+uv run --group dev pytest tests/unit   # unit only: 336 tests, seconds
 ```
 
-The suite stubs out the readiness probe globally, so nothing reaches the network
-and no test touches your real opencode config, state or recipe directories.
+Three kinds, described in [tests/README.md](tests/README.md):
+
+- **Unit** (`tests/unit/`): in-process, everything external faked.
+- **Local integration** (`tests/integration/`): the real gateway as a process
+  on loopback, driven by the real `gpuctl share` command, and one module that
+  uses the real OpenSSH `sshd` and `ssh` (skipped where they are missing).
+- **Live** (`tests/live/`): rents a Vast.ai instance and costs money. Never
+  collected by default and skipped without `GPUCTL_LIVE=1`. Passed on
+  2026-12-29, both against an existing instance and renting its own.
+
+The default suite needs no cloud credentials, reaches nothing beyond
+loopback, runs nothing as root and touches none of your real opencode
+config, state or recipe directories.
 
 ## Notes
 
 - Vast injects sshd into any image, so `vllm/vllm-openai:latest` works with
   `runtype: ssh` — you get both the server and a shell.
-- Container ports are requested through the env map (`"-p 8000:8000": "1"`)
-  and land on a *random* external port; `gpuctl` reads the real mapping out of
-  the instance's `ports` field.
+- Container ports are requested through the env map (`"-p 8003:8003": "1"`)
+  and land on a *random* external port. gpuctl requests one for every rental,
+  for the share sshd (vLLM's port + 3), and with `--public` one more for the
+  share gateway's TLS listener (+ 2). The model's own port is never
+  requested. gpuctl reads the real mapping out of the instance's `ports` field.
 - The serving key is passed as `$VLLM_API_KEY` and referenced by name in the
   onstart script, so the secret is not stored in Vast's onstart text.
 - Gated models need `--hf-token` (or `HF_TOKEN`).

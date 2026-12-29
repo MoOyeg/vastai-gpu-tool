@@ -252,11 +252,15 @@ class VastClient:
         rows = data.get("invoices", data) if isinstance(data, dict) else data
         return rows if isinstance(rows, list) else []
 
-    def logs(self, instance_id: int, tail: int = 200) -> str:
+    def logs(self, instance_id: int, tail: int = 200, *, https_only: bool = False) -> str:
+        """The container log. `https_only` returns nothing for a log that would
+        arrive unauthenticated: callers that trust what the log says ask for it."""
         data = self._request(
             "PUT", f"/instances/request_logs/{instance_id}/", json={"tail": str(tail)}
         )
         url = data.get("result_url")
+        if https_only and not str(url or "").lower().startswith("https://"):
+            return ""
         if not url:
             return str(data)
         # The log blob lands in object storage a moment after the request.

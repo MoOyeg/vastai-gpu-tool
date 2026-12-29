@@ -310,8 +310,10 @@ def _observe(client: VastClient, dep: Deployment, *, deep: bool = True) -> Snaps
         # created / loading / scheduling - image is coming down the wire.
         return Snapshot(dep, Phase.LOADING, inst, None, None, status_msg or status or "starting", cost)
 
-    endpoint = endpoint_for(inst, dep.port)
-    if not endpoint:
+    # A deployment bound to loopback has no public address to wait for, and
+    # none to fall back on: the tunnel is the only way in.
+    endpoint = None if tunnel.loopback(dep) else endpoint_for(inst, dep.port)
+    if not endpoint and not tunnel.loopback(dep):
         return Snapshot(dep, Phase.RUNNING, inst, None, None, "waiting for port mapping", cost)
 
     if tunnel.wanted(dep):
@@ -321,7 +323,7 @@ def _observe(client: VastClient, dep: Deployment, *, deep: bool = True) -> Snaps
         endpoint = tunnel.local_url(dep)
         if not endpoint:
             return Snapshot(dep, Phase.RUNNING, inst, None, None,
-                            "ssh tunnel is down — `gpuctl link` reopens it", cost,
+                            "ssh tunnel is down — `gpuctl watch` reopens it", cost,
                             tunnel_down=True)
 
     if not deep:

@@ -7,11 +7,16 @@ it cleanly on teardown.
 """
 from __future__ import annotations
 
+import contextlib
+import copy
+import fcntl
 import json
+import os
 import secrets
+import threading
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
 
 from .config import STATE_FILE, ensure_dirs
@@ -144,46 +149,191 @@ def new_serve_key() -> str:
     return "sk-vast-" + secrets.token_urlsafe(24)
 
 
+# ------------------------------------------------------------------ the file
+#
+# Several gpuctl processes write this file: a `watch` loop, the tunnel
+# supervisor, `reap` from cron, `share` on demand. Three rules keep them from
+# undoing each other:
+#
+#   1. Every write happens under one lock (`deployments.lock`), and re-reads
+#      the file inside it.
+#   2. A writer only overwrites what it changed. Each Deployment remembers the
+#      values it was loaded with; on save, a field (or a `notes` key) that still
+#      has its loaded value is taken from the file instead, where another
+#      process may have changed it since.
+#   3. The file is replaced in one step, from a private temporary that was
+#      written out in full first. An interrupted write leaves the old file.
+
+_guard = threading.RLock()
+_held: dict[str, Any] = {"fd": -1, "depth": 0}
+
+
+@contextlib.contextmanager
+def locked() -> Iterator[None]:
+    """Hold the state lock. Re-entrant in a thread; exclusive across processes."""
+    with _guard:
+        if _held["depth"] == 0:
+            ensure_dirs()
+            fd = os.open(str(STATE_FILE.with_name("deployments.lock")), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            _held["fd"] = fd
+        _held["depth"] += 1
+        try:
+            yield
+        finally:
+            _held["depth"] -= 1
+            if _held["depth"] == 0:
+                os.close(_held["fd"])       # closing the descriptor releases the lock
+                _held["fd"] = -1
+
+
 def _read_raw() -> dict[str, Any]:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"deployments": []}
+    if not isinstance(data, dict) or not isinstance(data.get("deployments"), list):
+        return {"deployments": []}
+    return data
+
+
+def _from_row(row: Any) -> Deployment | None:
+    if not isinstance(row, dict):
+        return None
+    known = Deployment.__dataclass_fields__
+    try:
+        dep = Deployment(**{k: v for k, v in row.items() if k in known})
+    except TypeError:
+        return None
+    if not isinstance(dep.notes, dict):
+        dep.notes = {}
+    _remember(dep)
+    return dep
+
+
+def _remember(dep: Deployment) -> None:
+    """Record what the file held for this deployment, to tell later what the caller changed."""
+    dep.__dict__["_base"] = copy.deepcopy(asdict(dep))
 
 
 def load_all(include_destroyed: bool = False) -> list[Deployment]:
     out: list[Deployment] = []
-    known = set(Deployment.__dataclass_fields__)
     for row in _read_raw().get("deployments", []):
-        try:
-            dep = Deployment(**{k: v for k, v in row.items() if k in known})
-        except TypeError:
-            continue
-        if dep.destroyed_at and not include_destroyed:
+        dep = _from_row(row)
+        if dep is None or (dep.destroyed_at and not include_destroyed):
             continue
         out.append(dep)
     return sorted(out, key=lambda d: d.created_at)
 
 
-def _write_all(deps: list[Deployment]) -> None:
+def _write_raw(data: dict[str, Any]) -> None:
+    """Replace the state file in one step. Call with the lock held."""
     ensure_dirs()
-    payload = {"version": 1, "deployments": [asdict(d) for d in deps]}
-    tmp = Path(str(STATE_FILE) + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(STATE_FILE)
-    # The file holds serving keys.
-    STATE_FILE.chmod(0o600)
+    data["version"] = 1
+    tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    # Private from the first byte: the file holds serving keys.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            view = memoryview((json.dumps(data, indent=2) + "\n").encode("utf-8"))
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, STATE_FILE)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)      # still there only if the write did not finish
+
+
+def _merge(mine: dict[str, Any], base: dict[str, Any] | None, theirs: dict[str, Any]) -> dict[str, Any]:
+    """What to write: the file's row, with only the caller's own changes laid over it."""
+    if base is None:
+        return {**theirs, **mine}       # a record nobody loaded: the caller's, whole
+    out = dict(theirs)                  # keeps fields this version does not know
+    for key, value in mine.items():
+        if key == "notes":
+            continue
+        if value != base.get(key):
+            out[key] = value
+    notes = dict(theirs.get("notes") or {}) if isinstance(theirs.get("notes"), dict) else {}
+    was = base.get("notes") or {}
+    now = mine.get("notes") or {}
+    for key in set(was) | set(now):
+        if key not in now:
+            if key in was:
+                notes.pop(key, None)    # the caller removed it
+        elif key not in was or now[key] != was[key]:
+            notes[key] = now[key]       # the caller set or changed it
+    out["notes"] = notes
+    return out
+
+
+def _absorb(dep: Deployment, base: dict[str, Any] | None, theirs: dict[str, Any]) -> None:
+    """Bring into `dep` what others wrote, leaving every object the caller changed as it is.
+
+    Callers hold references into `dep.notes`; those must stay the live ones.
+    """
+    if base is None:
+        return
+    for name in Deployment.__dataclass_fields__:
+        if name != "notes" and name in theirs and getattr(dep, name) == base.get(name):
+            setattr(dep, name, copy.deepcopy(theirs[name]))
+    was = base.get("notes") or {}
+    theirs_notes = theirs.get("notes") if isinstance(theirs.get("notes"), dict) else {}
+    for key in set(was) | set(theirs_notes):
+        if key in dep.notes and (key not in was or dep.notes[key] != was[key]):
+            continue                        # the caller's own change
+        if key not in dep.notes and key in was:
+            continue                        # the caller's own removal
+        if key in theirs_notes:
+            if key not in dep.notes or dep.notes[key] != theirs_notes[key]:
+                dep.notes[key] = copy.deepcopy(theirs_notes[key])
+        else:
+            dep.notes.pop(key, None)
 
 
 def save(dep: Deployment) -> None:
-    deps = load_all(include_destroyed=True)
-    for i, existing in enumerate(deps):
-        if existing.instance_id == dep.instance_id:
-            deps[i] = dep
-            break
-    else:
-        deps.append(dep)
-    _write_all(deps)
+    """Write this deployment's changes, keeping what other processes wrote meanwhile.
+
+    Afterwards `dep` also holds what those other processes wrote.
+    """
+    with locked():
+        data = _read_raw()
+        rows = data["deployments"]
+        mine = copy.deepcopy(asdict(dep))
+        base = dep.__dict__.get("_base")
+        for i, row in enumerate(rows):
+            if isinstance(row, dict) and row.get("instance_id") == dep.instance_id:
+                rows[i] = _merge(mine, base, row)
+                _absorb(dep, base, row)
+                break
+        else:
+            rows.append(mine)
+        _write_raw(data)
+    _remember(dep)
+
+
+def update(instance_id: int, change: Callable[[Deployment], Any]) -> Deployment | None:
+    """Read, change and write one deployment as a single step.
+
+    `change` gets the copy that is on disk now, destroyed or not, and edits it
+    in place. For anything that must not be built on a stale read: a list that
+    two commands append to, a counter. Returns the saved deployment, or None
+    if there is no such record.
+    """
+    with locked():
+        dep = find(instance_id, include_destroyed=True)
+        if dep is None:
+            return None
+        change(dep)
+        save(dep)
+        return dep
 
 
 def find(instance_id: int, include_destroyed: bool = False) -> Deployment | None:

@@ -10,10 +10,19 @@ The tunnel outlives the command that opened it. A small supervisor
 exits once the deployment is no longer tracked or another supervisor has
 replaced it. Everything needed to find and stop it lives in
 `dep.notes["tunnel"]`.
+
+The box's host key is pinned per deployment. Where the box printed its host
+keys into the instance log, the pin comes from that log, fetched over Vast's
+authenticated API, and ssh is strict from the first connection. Otherwise the
+key is trusted on first use and that is said out loud. Either way a key that
+later differs stops the connection: nothing here resets a pin.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import re
 import shutil
 import signal
 import socket
@@ -27,6 +36,15 @@ from . import config, state
 from .state import Deployment
 
 NOTE = "tunnel"
+ACCESS = "ssh"             # where a deployment without a tunnel keeps its key record
+BIND = "bind"              # notes["bind"] == "loopback": vLLM is not published at all
+LOOPBACK = "loopback"
+VERIFIED = "vast-log"      # host key matched what the box printed into its Vast log
+FIRST_USE = "first-use"    # host key accepted unseen the first time
+HOSTKEY_MARK = "[gpuctl] hostkey"
+HOSTKEY_TAIL = 4000        # log lines asked for; a log this long is not trusted for host keys
+RUN_TIMEOUT = 90.0
+_KEY_RE = re.compile(r"\b(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))\s+(AAAA[0-9A-Za-z+/]+=*)")
 RETRY_SECONDS = 5.0
 UP_TIMEOUT = 30.0          # ssh connecting and binding the local port
 KEY_SETTLE_TIMEOUT = 90.0  # Vast takes a few seconds to install an attached key
@@ -45,9 +63,14 @@ class TunnelError(RuntimeError):
 # ------------------------------------------------------------------ the record
 
 
+def loopback(dep: Deployment) -> bool:
+    """Is vLLM bound to the box's loopback, with no published port to fall back on?"""
+    return dep.notes.get(BIND) == LOOPBACK
+
+
 def wanted(dep: Deployment) -> bool:
     """Should this deployment's clients and probes go through a tunnel?"""
-    return dep.notes.get(NOTE) is not None
+    return dep.notes.get(NOTE) is not None or loopback(dep)
 
 
 def want(dep: Deployment) -> None:
@@ -75,14 +98,109 @@ def known_hosts_path(instance_id: int) -> Path:
 # ------------------------------------------------------------------------ ssh
 
 
+# ------------------------------------------------------------------ host keys
+
+
+def parse_host_keys(log: object, *, tail: int | None = None) -> list[tuple[str, str]]:
+    """Host keys the box printed into its own log: (type, blob) pairs.
+
+    Only the lines the onstart script marked count, and only the first run of
+    them: those are written before the model server exists, so nothing a
+    request makes the server log can add a key later. That holds only for a
+    log seen from its beginning. `tail` is how many lines were asked for: a
+    log that fills it may have lost its start, and yields no keys.
+    """
+    if not isinstance(log, str):
+        return []
+    if tail is not None and len(log.splitlines()) >= tail:
+        return []
+    keys: list[tuple[str, str]] = []
+    seen = False
+    for line in log.splitlines():
+        if HOSTKEY_MARK not in line:
+            if seen and keys:
+                break
+            continue
+        seen = True
+        found = _KEY_RE.search(line.split(HOSTKEY_MARK, 1)[1])
+        if found and found.groups() not in keys and _whole_key(*found.groups()):
+            keys.append((found.group(1), found.group(2)))
+    return keys
+
+
+def _whole_key(kind: str, blob: str) -> bool:
+    """Is this the complete key it claims to be? Vast's log cuts long lines, and
+    a key cut short matches nothing: it is not worth pinning."""
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except ValueError:
+        return False
+    name = kind.encode()
+    return raw[:4] == len(name).to_bytes(4, "big") and raw[4:4 + len(name)] == name
+
+
+def host_field(host: str, port: int) -> str:
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def pinned(instance_id: int) -> list[tuple[str, str]]:
+    """The host keys this deployment is pinned to, if any."""
+    try:
+        text = known_hosts_path(instance_id).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    keys = []
+    for line in text.splitlines():
+        found = None if line.lstrip().startswith("#") else _KEY_RE.search(line)
+        if found and found.groups() not in keys:
+            keys.append((found.group(1), found.group(2)))
+    return keys
+
+
+def trust(instance_id: int) -> str:
+    """How the pin was established: VERIFIED, FIRST_USE, or "" when there is none."""
+    if not pinned(instance_id):
+        return ""
+    try:
+        first = known_hosts_path(instance_id).read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, IndexError):
+        return FIRST_USE
+    return VERIFIED if first.strip() == f"# gpuctl: {VERIFIED}" else FIRST_USE
+
+
+def pin(instance_id: int, host: str, port: int, keys: list[tuple[str, str]], how: str) -> None:
+    """Write the pin for one address. `keys` is everything the box may present."""
+    config.ensure_dirs()
+    path = known_hosts_path(instance_id)
+    lines = [f"# gpuctl: {how}"] + [f"{host_field(host, port)} {kind} {blob}" for kind, blob in keys]
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def fingerprint(blob: str) -> str:
+    """The `SHA256:…` form ssh prints, for comparing by eye or by phone."""
+    try:
+        digest = hashlib.sha256(base64.b64decode(blob)).digest()
+    except ValueError:
+        return "SHA256:?"
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def fingerprints(instance_id: int) -> list[str]:
+    return [f"{kind} {fingerprint(blob)}" for kind, blob in pinned(instance_id)]
+
+
 def _ssh_options(instance_id: int) -> list[str]:
     # The host key is pinned per deployment, not in ~/.ssh/known_hosts: Vast
     # reuses proxy host:port pairs across instances, so a shared file would
     # either collide with a stale entry or need its checks turned off.
+    # Once there is a pin nothing new is ever accepted.
     opts = [
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=20",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"StrictHostKeyChecking={'yes' if pinned(instance_id) else 'accept-new'}",
         "-o", f"UserKnownHostsFile={known_hosts_path(instance_id)}",
     ]
     key = os.environ.get("GPUCTL_SSH_KEY", "").strip()
@@ -98,7 +216,8 @@ def ssh_command(instance_id: int, host: str, port: int, local_port: int, remote_
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         # Bound to loopback explicitly: the point is to keep this off the network.
-        "-L", f"127.0.0.1:{local_port}:localhost:{remote_port}",
+        # The far end is named by address too: vLLM listens on 127.0.0.1 only.
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
         "-p", str(port), f"root@{host}",
     ]
 
@@ -136,6 +255,24 @@ def _preflight(instance_id: int, host: str, port: int) -> tuple[bool, str]:
         return False, str(exc)
     lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
     return done.returncode == 0, lines[-1].strip() if lines else ""
+
+
+def run(instance_id: int, host: str, port: int, command: str, data: bytes = b"",
+        timeout: float = RUN_TIMEOUT) -> tuple[int, str, str]:
+    """Run one command on the box as the owner. `data` is its stdin.
+
+    Anything secret goes in `data`, never in `command`: a command line is
+    visible to every process on both machines.
+    """
+    cmd = ["ssh", *_ssh_options(instance_id), "-p", str(port), f"root@{host}", command]
+    try:
+        done = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 255, "", "ssh timed out"
+    except OSError as exc:
+        return 255, "", str(exc)
+    return (done.returncode, done.stdout.decode("utf-8", "replace"),
+            done.stderr.decode("utf-8", "replace"))
 
 
 def _spawn(instance_id: int, host: str, port: int, local_port: int, remote_port: int) -> int:
@@ -197,38 +334,64 @@ def _kill(pid: int) -> None:
 # ------------------------------------------------------------------ lifecycle
 
 
-def ensure(
+def _mismatch(why: str) -> bool:
+    low = why.lower()
+    return "host key verification failed" in low or "host identification has changed" in low
+
+
+def access(
     dep: Deployment,
     host: str,
     port: int,
     *,
     attach: Callable[[str], None] | None = None,
-) -> str:
-    """Open the tunnel if it is not already up. Returns the local URL.
+    host_keys: Callable[[], list[tuple[str, str]]] | None = None,
+) -> None:
+    """Make sure this machine can log in to the box, with its host key pinned.
 
     `attach` authorises a public key on the instance. It is called at most
     once per deployment, and only after ssh has refused every key this machine
     offered: keys registered on the Vast account are installed at rent time,
     but that account key is often on a different machine than this one.
+
+    `host_keys` returns the keys the box published through Vast. It is asked
+    once, before the first connection; with an answer, ssh is strict from the
+    start. Set GPUCTL_HOST_KEY=first-use to skip it.
     """
     if not shutil.which("ssh"):
         raise TunnelError("no `ssh` on PATH", fatal=True)
-    note = dep.notes.setdefault(NOTE, {})
-    url = local_url(dep)
-    if url and (note.get("ssh_host"), note.get("ssh_port")) == (host, port):
-        return url
-    if note.get("pid"):
-        _kill(note["pid"])
-        # Let the old listener go, so the clients' port can be reused.
-        for _ in range(20):
-            if not note.get("local_port") or not _listening(note["local_port"]):
-                break
-            time.sleep(0.25)
+    note = dep.notes[NOTE] if dep.notes.get(NOTE) is not None else dep.notes.setdefault(ACCESS, {})
     config.ensure_dirs()
+    have = pinned(dep.instance_id)
+    if not have:
+        published = []
+        if host_keys is not None and os.environ.get("GPUCTL_HOST_KEY", "").strip() != FIRST_USE:
+            published = host_keys()
+        if published:
+            pin(dep.instance_id, host, port, published, VERIFIED)
+        else:
+            # ssh appends the key it accepts below this line.
+            path = known_hosts_path(dep.instance_id)
+            path.write_text(f"# gpuctl: {FIRST_USE}\n", encoding="utf-8")
+            path.chmod(0o600)
+    elif not any(line.startswith(host_field(host, port) + " ")
+                 for line in known_hosts_path(dep.instance_id).read_text(encoding="utf-8").splitlines()):
+        # Same box at a new address (Vast moved it between proxy and direct):
+        # the keys are the box's own, so the pin follows it.
+        pin(dep.instance_id, host, port, have, trust(dep.instance_id))
 
     ok, why = _preflight(dep.instance_id, host, port)
+    if not ok and _mismatch(why):
+        how = ("the one the box published in its Vast log" if trust(dep.instance_id) == VERIFIED
+               else "the one pinned on first use")
+        raise TunnelError(
+            f"the SSH host key offered at {host}:{port} is not {how}. Not connecting: "
+            f"someone may be between this machine and the box. Pinned: "
+            f"{', '.join(fingerprints(dep.instance_id)) or 'none'} "
+            f"({known_hosts_path(dep.instance_id)}).", fatal=True)
+    attached = any((dep.notes.get(key) or {}).get("key_attached") for key in (NOTE, ACCESS))
     if not ok and "permission denied" in why.lower():
-        if not note.get("key_attached"):
+        if not attached:
             found = public_key()
             if attach is None or found is None:
                 raise TunnelError(
@@ -250,6 +413,32 @@ def ensure(
     if not ok:
         raise TunnelError(f"ssh to {host}:{port} failed: {why or 'no detail'}")
 
+
+def ensure(
+    dep: Deployment,
+    host: str,
+    port: int,
+    *,
+    attach: Callable[[str], None] | None = None,
+    host_keys: Callable[[], list[tuple[str, str]]] | None = None,
+) -> str:
+    """Open the tunnel if it is not already up. Returns the local URL."""
+    if not shutil.which("ssh"):
+        raise TunnelError("no `ssh` on PATH", fatal=True)
+    note = dep.notes.setdefault(NOTE, {})
+    url = local_url(dep)
+    if url and (note.get("ssh_host"), note.get("ssh_port")) == (host, port):
+        return url
+    if note.get("pid"):
+        _kill(note["pid"])
+        # Let the old listener go, so the clients' port can be reused.
+        for _ in range(20):
+            if not note.get("local_port") or not _listening(note["local_port"]):
+                break
+            time.sleep(0.25)
+
+    access(dep, host, port, attach=attach, host_keys=host_keys)
+
     local_port = _free_port([note.get("local_port") or 0, dep.port])
     pid = _spawn(dep.instance_id, host, port, local_port, dep.port)
     note.update(pid=pid, local_port=local_port, ssh_host=host, ssh_port=port)
@@ -265,17 +454,26 @@ def ensure(
     raise TunnelError(f"the tunnel did not come up; see {log_path(dep.instance_id)}")
 
 
-def stop(dep: Deployment) -> bool:
-    """Close the tunnel and forget it. Returns True if there was one."""
+def stop(dep: Deployment, *, forget: bool = False) -> bool:
+    """Close the tunnel. Returns True if there was one.
+
+    The host key pin outlives the tunnel while the box does: shares hand it to
+    other machines, and reopening must not mean trusting a key afresh. `forget`
+    drops it, for a box that is gone.
+    """
     note = dep.notes.pop(NOTE, None)
-    if note is None:
-        return False
-    if note.get("pid"):
+    if note is not None and note.get("key_attached"):
+        # The key is still on the box; do not try to attach it a second time.
+        dep.notes[ACCESS] = {"key_attached": True, "key_path": note.get("key_path")}
+    if note is not None and note.get("pid"):
         _kill(note["pid"])
-    for path in (log_path(dep.instance_id), known_hosts_path(dep.instance_id)):
-        path.unlink(missing_ok=True)
-    state.save(dep)
-    return True
+    log_path(dep.instance_id).unlink(missing_ok=True)
+    if forget:
+        dep.notes.pop(ACCESS, None)
+        known_hosts_path(dep.instance_id).unlink(missing_ok=True)
+    if note is not None or forget:
+        state.save(dep)
+    return note is not None
 
 
 # ----------------------------------------------------------------- supervisor

@@ -130,7 +130,7 @@ def test_extra_env_reaches_the_container(recipe_dir):
     env = provision.build_env(port=8000, serve_key="k",
                               extra=recipes.get("envy").extra_env)
     assert env["VLLM_FLOAT32_MATMUL_PRECISION"] == "high"
-    assert env["-p 8000:8000"] == "1", "port request must survive the merge"
+    assert env["VLLM_API_KEY"] == "k", "the serving key must survive the merge"
 
 
 def test_shipped_reasoning_recipes_are_coherent():

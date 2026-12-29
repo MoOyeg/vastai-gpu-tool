@@ -19,6 +19,7 @@ def serving(monkeypatch, tmp_path):
     client.get_instance.return_value = {
         "id": 42, "actual_status": "running", "public_ipaddr": "192.0.2.4",
         "ports": {"8000/tcp": [{"HostPort": "34100"}]},
+        "ssh_host": "ssh9.vast.example", "ssh_port": 15404,
     }
     monkeypatch.setattr(cli, "_client", lambda: nullcontext(client))
     monkeypatch.setattr(opencode, "OPENCODE_GLOBAL_CONFIG", tmp_path / "opencode.json")
@@ -121,11 +122,14 @@ def test_interrupted_restore_can_retry_after_down(serving, monkeypatch):
 
 
 @pytest.mark.parametrize("command,model", [("up", "build-a"), ("launch", "llama70b")])
-def test_rental_to_cline(serving, monkeypatch, command, model):
+def test_rental_to_cline(serving, ssh, monkeypatch, command, model):
     offer = {"id": 3, "gpu_name": "A100", "num_gpus": 2, "gpu_ram": 81920,
              "compute_cap": 800, "dph_total": 0.25}
     monkeypatch.setattr(cli.planner, "fetch_market", lambda c: [offer])
     monkeypatch.setattr(cli.provision, "search", lambda *a, **kw: [offer])
     monkeypatch.setattr(cli.provision, "launch", lambda *a, **kw: state.find(42))
     invoke(command, model, "--cline", "--yes")
-    assert cline.read(cline.data_dir() / cline.STATE)["actModeOpenAiModelId"] == "served"
+    data = cline.read(cline.data_dir() / cline.STATE)
+    assert data["actModeOpenAiModelId"] == "served"
+    # A rental is reached through its tunnel without being asked: there is no public port.
+    assert data["openAiBaseUrl"] == "http://127.0.0.1:8000/v1"

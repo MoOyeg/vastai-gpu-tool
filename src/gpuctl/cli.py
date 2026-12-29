@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import typer
+from typer.core import TyperCommand
 from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
@@ -40,12 +42,15 @@ from .track import (
     set_opencode_default, snapshot, unlink_cline, unlink_conductor, unlink_opencode,
 )
 from .recipes import BUILTIN_DIRNAME as BUILTIN_DIR
-from .vast import VastClient, VastError, normalize_gpu_name, ssh_target
+from .vast import VastClient, VastError, endpoint_for, normalize_gpu_name, ssh_target
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     help="Provision, track and auto-wire Vast.ai GPU instances into opencode.",
+    # An unexpected error must not print the local variables around it: they
+    # include serving keys and share tokens.
+    pretty_exceptions_show_locals=False,
 )
 console = Console()
 err = Console(stderr=True)
@@ -125,6 +130,9 @@ def doctor() -> None:
         "SSH public key", ssh_pub.exists(),
         f"{ssh_pub} (add it at cloud.vast.ai/manage-keys/)" if ssh_pub.exists() else "none found",
     ))
+
+    ssh_bin = shutil.which("ssh")
+    rows.append(("ssh client", bool(ssh_bin), ssh_bin or "needed: the model is reached over an SSH tunnel"))
 
     deps = state.load_all()
     rows.append(("tracked deployments", True, str(len(deps))))
@@ -213,6 +221,10 @@ def _resolve_spec(
         _fail(str(exc))
 
 
+_TUNNEL_HELP = ("accepted for compatibility: the model is always reached through an SSH "
+                "tunnel, and opencode and Cline get a localhost address")
+_PUBLIC_HELP = ("experimental: also publish one port for an authenticated TLS endpoint, used by "
+                "`gpuctl share --public`. The model itself stays unpublished")
 _SPEC_HELP = ("speculative decoding method, or 'auto' for the model's own MTP head "
               f"(falls back to ngram). Known: {', '.join(sorted(spec_mod.METHODS))[:120]}…")
 
@@ -369,12 +381,12 @@ def launch(
     on_stall: str = typer.Option("warn", "--on-stall", help="what to do if it hangs: warn | destroy"),
     spec: Optional[str] = typer.Option(None, "--spec", help=_SPEC_HELP),
     spec_model: Optional[str] = typer.Option(None, "--spec-model", help="draft checkpoint for --spec"),
-    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
+    tunnel: bool = typer.Option(True, "--tunnel", help=_TUNNEL_HELP),
+    public: bool = typer.Option(False, "--public", help=_PUBLIC_HELP),
     spec_tokens: Optional[int] = typer.Option(None, "--spec-tokens", help="tokens to draft per step"),
 ) -> None:
     """Launch any catalogue model on the cheapest hardware that fits it."""
-    if tunnel:
-        _check_tunnel()
+    _check_tunnel()
     if cline:
         _check_cline()
     try:
@@ -433,12 +445,11 @@ def launch(
             raise typer.Exit(1)
         try:
             dep = provision.launch(c, r, chosen.offer, port=port, disk_gb=r.disk_gb,
-                                   ttl_hours=ttl, hf_token=hf_token)
+                                   ttl_hours=ttl, hf_token=hf_token, public=public)
         except VastError as exc:
             _fail(str(exc))
 
-    if tunnel:
-        tunnel_mod.want(dep)   # before the first probe; see `up`
+    tunnel_mod.want(dep)   # before the first probe; see `up`
     state.save(dep)
     console.print(f"[green]rented[/] instance [bold]{dep.instance_id}[/] at {_money(dep.dph_at_launch)}/hr")
     if watch_after:
@@ -658,7 +669,8 @@ def up(
     set_default: bool = typer.Option(False, "--set-default", help="make this opencode's default model"),
     cline: bool = typer.Option(False, "--cline", help="also configure Cline Plan and Act once serving"),
     conductor: bool = typer.Option(False, "--conductor", help="also set Conductor's default model once serving"),
-    tunnel: bool = typer.Option(False, "--tunnel", help="reach vLLM through an SSH tunnel; opencode and Cline get a localhost address"),
+    tunnel: bool = typer.Option(True, "--tunnel", help=_TUNNEL_HELP),
+    public: bool = typer.Option(False, "--public", help=_PUBLIC_HELP),
     on_stall: str = typer.Option("warn", "--on-stall", help="what to do if it hangs: warn | destroy"),
     spec: Optional[str] = typer.Option(None, "--spec", help=_SPEC_HELP),
     spec_model: Optional[str] = typer.Option(None, "--spec-model", help="draft checkpoint for --spec"),
@@ -670,8 +682,7 @@ def up(
         r = recipe_mod.get(recipe)
     except (KeyError, recipe_mod.RecipeError) as exc:
         _fail(str(exc))
-    if tunnel:
-        _check_tunnel()
+    _check_tunnel()
     if cline:
         if r.kind != "chat":
             _fail("--cline requires a chat model")
@@ -746,15 +757,14 @@ def up(
         try:
             dep = provision.launch(
                 c, r, chosen,
-                port=port, disk_gb=disk_gb, ttl_hours=ttl, hf_token=hf_token,
+                port=port, disk_gb=disk_gb, ttl_hours=ttl, hf_token=hf_token, public=public,
             )
         except VastError as exc:
             _fail(str(exc))
 
-    if tunnel:
-        # Recorded before the first probe, so the serving key never goes to the
-        # public port: a later `watch` honours it without being told again.
-        tunnel_mod.want(dep)
+    # Recorded before the first probe: the model port is not published, so the
+    # tunnel is the only way to it and a later `watch` opens it without being told.
+    tunnel_mod.want(dep)
     state.save(dep)
     console.print(
         f"[green]rented[/] instance [bold]{dep.instance_id}[/] "
@@ -995,7 +1005,60 @@ def watch(
 def _check_tunnel() -> None:
     """Fail before any money is spent if this machine cannot open a tunnel."""
     if not shutil.which("ssh"):
-        _fail("--tunnel needs `ssh` on PATH")
+        _fail("gpuctl reaches the model through an SSH tunnel and needs `ssh` on PATH")
+
+
+def _attacher(client: VastClient, dep: Deployment):
+    def attach(public_key: str) -> None:
+        try:
+            client.attach_ssh_key(dep.instance_id, public_key)
+        except VastError as exc:
+            raise tunnel_mod.TunnelError(str(exc), fatal=True) from None
+        found = tunnel_mod.public_key()
+        err.print(f"[dim]the box refused this machine's SSH keys; attached "
+                  f"{found[0] if found else 'a local public key'} to instance "
+                  f"{dep.instance_id} (this instance only).[/]")
+    return attach
+
+
+def _published_host_keys(client: VastClient, dep: Deployment):
+    """The host keys the box printed into its log, read back through Vast's API."""
+    def fetch() -> list[tuple[str, str]]:
+        try:
+            log = client.logs(dep.instance_id, tail=tunnel_mod.HOSTKEY_TAIL, https_only=True)
+            return tunnel_mod.parse_host_keys(log, tail=tunnel_mod.HOSTKEY_TAIL)
+        except VastError:
+            return []
+    return fetch
+
+
+def _say_trust(dep: Deployment, before: str) -> None:
+    """Say, once, how the box's SSH host key came to be trusted."""
+    now = tunnel_mod.trust(dep.instance_id)
+    if not now or now == before:
+        return
+    prints = ", ".join(tunnel_mod.fingerprints(dep.instance_id))
+    if now == tunnel_mod.VERIFIED:
+        err.print(f"[dim]ssh host key pinned from the instance's own log, read through Vast's "
+                  f"API: {prints}[/]")
+    else:
+        err.print(f"[yellow]ssh host key trusted on first use:[/] {prints}. Nothing verified it; "
+                  f"it is pinned from now on, and a different key later stops the connection.")
+
+
+def _ssh_access(client: VastClient, dep: Deployment, inst: Optional[dict[str, Any]] = None) -> tuple[str, int]:
+    """Make sure this machine can ssh to the box with a pinned host key. Returns (host, port)."""
+    inst = inst or client.get_instance(dep.instance_id)
+    target = ssh_target(inst) if inst else None
+    if not target:
+        raise tunnel_mod.TunnelError("no ssh endpoint yet — the instance is probably still loading")
+    before = tunnel_mod.trust(dep.instance_id)
+    try:
+        tunnel_mod.access(dep, target[0], target[1], attach=_attacher(client, dep),
+                          host_keys=_published_host_keys(client, dep))
+    finally:
+        _say_trust(dep, before)
+    return target
 
 
 def _open_tunnel(client: VastClient, dep: Deployment, inst: Optional[dict[str, Any]] = None) -> str:
@@ -1004,18 +1067,12 @@ def _open_tunnel(client: VastClient, dep: Deployment, inst: Optional[dict[str, A
     target = ssh_target(inst) if inst else None
     if not target:
         raise tunnel_mod.TunnelError("no ssh endpoint yet — the instance is probably still loading")
-
-    def attach(public_key: str) -> None:
-        try:
-            client.attach_ssh_key(dep.instance_id, public_key)
-        except VastError as exc:
-            raise tunnel_mod.TunnelError(str(exc), fatal=True) from None
-        found = tunnel_mod.public_key()
-        console.print(f"[dim]the box refused this machine's SSH keys; attached "
-                      f"{found[0] if found else 'a local public key'} to instance "
-                      f"{dep.instance_id} (this instance only).[/]")
-
-    return tunnel_mod.ensure(dep, target[0], target[1], attach=attach)
+    before = tunnel_mod.trust(dep.instance_id)
+    try:
+        return tunnel_mod.ensure(dep, target[0], target[1], attach=_attacher(client, dep),
+                                 host_keys=_published_host_keys(client, dep))
+    finally:
+        _say_trust(dep, before)
 
 
 def _check_cline() -> None:
@@ -1227,83 +1284,384 @@ def unlink(ref: Optional[str] = typer.Argument(None)) -> None:
         console.print("[dim]closed the ssh tunnel.[/]")
 
 
-@app.command()
+class _ShareCommand(TyperCommand):
+    """`--revoke` with nothing after it still means every share, as it always did."""
+
+    def parse_args(self, ctx, args):
+        args = list(args)
+        for i, arg in enumerate(args):
+            if arg == "--revoke" and (i + 1 == len(args) or args[i + 1].startswith("-")):
+                args[i] = "--revoke-all"
+        return super().parse_args(ctx, args)
+
+
+def _share_gate(client: VastClient, dep: Deployment, inst: Optional[dict[str, Any]] = None) -> share_mod.GateClient:
+    """The gateway on the box, reached over this machine's own ssh access."""
+    try:
+        host, port = _ssh_access(client, dep, inst)
+    except tunnel_mod.TunnelError as exc:
+        raise share_mod.GateError(str(exc)) from None
+    return share_mod.GateClient(
+        lambda command, data: tunnel_mod.run(dep.instance_id, host, port, command, data))
+
+
+def _share_rows(client: VastClient, dep: Deployment) -> tuple[list[dict[str, Any]], str]:
+    """Every share, and how the box's side of it was learned."""
+    if not dep.notes.get(share_mod.GATE):
+        return share_mod.listing(dep, None), "not installed"
+    try:
+        box = _share_gate(client, dep).read("list")      # a listing installs and starts nothing
+    except share_mod.ShareError as exc:
+        if str(exc) == share_mod.NOT_INSTALLED:
+            return share_mod.listing(dep, None), "not installed"
+        err.print(f"[yellow]could not ask the box:[/] {exc}. Showing this machine's records only.")
+        return share_mod.listing(dep, None), "unreachable"
+    return share_mod.listing(dep, box.get("shares") or []), "ok" if box.get("running") else "down"
+
+
+def _published(inst: dict[str, Any], container_port: Any) -> Optional[tuple[str, int]]:
+    """Where a container port is reached from outside: (address, port), if Vast mapped it."""
+    url = endpoint_for(inst, int(container_port)) if container_port else None
+    if not url:
+        return None
+    address, _, external = url.removeprefix("http://").rpartition(":")
+    return address, int(external)
+
+
+def _share_status(client: VastClient, dep: Deployment) -> dict[str, Any]:
+    """Ask, and only ask. No key is attached, nothing is installed, no record is written."""
+    try:
+        inst = client.get_instance(dep.instance_id)
+    except VastError as exc:
+        return share_mod.diagnose(dep, None, f"Vast could not be asked: {exc}")
+    if not inst:
+        return share_mod.diagnose(dep, None, "the instance is not on the account any more")
+    published = bool(_published(inst, dep.notes.get(share_mod.SHARE_PORT))) \
+        if dep.notes.get(share_mod.SHARE_PORT) else None
+    target = ssh_target(inst)
+    if not target:
+        return share_mod.diagnose(dep, None, "the instance has no ssh endpoint yet", published)
+    if not tunnel_mod.pinned(dep.instance_id):
+        return share_mod.diagnose(dep, None, "this machine has not connected to the box yet "
+                                  f"(`gpuctl link {dep.instance_id}` does)", published)
+    gate = share_mod.GateClient(
+        lambda command, data: tunnel_mod.run(dep.instance_id, target[0], target[1], command, data))
+    try:
+        return share_mod.diagnose(dep, gate.read("status"), "", published)
+    except share_mod.ShareError as exc:
+        return share_mod.diagnose(dep, None, str(exc), published)
+
+
+def _print_share_status(report: dict[str, Any]) -> None:
+    def yn(value: Any) -> str:
+        return "unknown" if value is None else "yes" if value else "no"
+
+    gateway, sync, compat, legacy = (report["gateway"], report.get("sync") or {},
+                                     report["compatibility"], report["legacy"])
+    table = Table(show_header=False, expand=False)
+    table.add_column(style="bold")
+    table.add_column(overflow="fold")
+    if not gateway["reachable"]:
+        table.add_row("gateway", gateway["detail"] if gateway.get("installed") is not False
+                      else "not installed (no share has been made on this box)")
+    else:
+        table.add_row("gateway", ("running" if gateway["running"] else "[bold red]not running[/]")
+                      + f", protocol {gateway['version']}, build {gateway['source']}"
+                      + ("" if gateway["matches_this_gpuctl"] else " [yellow](differs from this gpuctl)[/]"))
+        table.add_row("share sshd", "running" if gateway["share_sshd_running"]
+                      else "[bold red]not running[/], though tunnel shares are live"
+                      if gateway.get("share_sshd_needed") and gateway["running"]
+                      else "stopped (it runs only while a tunnel share is live)")
+        table.add_row("in use now", f"{gateway['ssh_connections']} ssh connection(s), "
+                      f"{gateway['requests_in_flight']} request(s) in flight")
+        box = report.get("box") or {}
+        table.add_row("shares on the box", f"{box.get('active', 0)} active, {box.get('expired', 0)} "
+                      f"expired, {box.get('revoked', 0)} revoked")
+    mine = report["records"]
+    table.add_row("shares recorded here", f"{mine['active']} active, {mine['expired']} expired, "
+                  f"{mine['revoked']} revoked")
+    table.add_row("pending revocations", ", ".join(mine["pending_revocations"]) or "none")
+    table.add_row("records match the box", yn(sync.get("in_sync")))
+    table.add_row("rental", f"model on loopback: {yn(compat['model_bound_to_loopback'])}; "
+                  f"share port: {yn(compat['share_port_published'] if compat['share_port_requested'] else False)}; "
+                  f"public port: {yn(compat['public_port_requested'])}")
+    table.add_row("legacy", f"{legacy['shares_with_owner_key']} share(s) holding your serving key, "
+                  f"{legacy['shares_key_removed']} with the SSH key removed")
+    console.print(table)
+    for problem in report["problems"]:
+        err.print(f"[yellow]•[/] {problem}")
+    if not report["problems"]:
+        err.print("[green]nothing needs attention.[/]")
+
+
+def _share_table(rows: list[dict[str, Any]]) -> Table:
+    """Narrow terminals fold the dates onto two lines; nothing is ever cut short."""
+    table = Table(header_style="bold", expand=False)
+    table.add_column("id", no_wrap=True)
+    table.add_column("name", overflow="fold")
+    table.add_column("kind", no_wrap=True)
+    for column in ("created (UTC)", "expires (UTC)"):
+        table.add_column(column, overflow="fold")
+    table.add_column("status", no_wrap=True)
+    table.add_column("last used (UTC)", overflow="fold")
+    table.add_column("requests", justify="right")
+
+    def when(stamp: Optional[str], absent: str = "—") -> str:
+        return stamp.replace("T", " ") if stamp else absent
+
+    for row in rows:
+        style = {"active": "green", "revoking": "bold red", "legacy": "yellow"}.get(row["status"], "dim")
+        table.add_row(row["id"], row["name"] or "—", row["kind"], when(row["created_at"]),
+                      when(row["expires_at"], "never"), Text(str(row["status"]), style=style),
+                      when(row["last_used"]),
+                      "—" if row["requests"] is None else str(row["requests"]))
+    return table
+
+
+def _report_revocation(dep: Deployment, result: share_mod.Revocation, as_json: bool) -> None:
+    outcomes = result.outcomes
+    if as_json:
+        typer.echo(json.dumps({"instance_id": dep.instance_id,
+                               "complete": result.complete,
+                               "ssh_sessions_ended": result.ssh_sessions_ended,
+                               "shares": [o.as_dict() for o in outcomes]}, indent=2))
+    for outcome in outcomes:
+        label = f"{outcome.id}" + (f" ({outcome.name})" if outcome.name else "")
+        if outcome.complete:
+            err.print(f"[green]revoked[/] {label}: " + "; ".join(
+                f"{step} {what}" for step, what in outcome.steps.items()))
+        else:
+            err.print(f"[bold red]not revoked[/] {label}: {outcome.detail}")
+    if result.ssh_sessions_ended:
+        err.print(f"{result.ssh_sessions_ended} SSH session(s) ended on instance {dep.instance_id}.")
+    if not outcomes:
+        err.print(f"[dim]nothing to revoke on instance {dep.instance_id}.[/]")
+    if not result.complete:
+        err.print(f"[yellow]Revocation is incomplete.[/] Run the same command again to retry; "
+                  f"`gpuctl down {dep.instance_id}` ends every share with the instance.")
+        raise typer.Exit(1)
+
+
+@app.command(cls=_ShareCommand)
 def share(
     ref: Optional[str] = typer.Argument(None),
+    name: Optional[str] = typer.Option(None, "--name", help="a name for this share, to list and revoke it by"),
+    ttl: Optional[str] = typer.Option(None, "--ttl", help=f"how long the share lasts: 30m, 8h, 7d (default {share_mod.DEFAULT_TTL})"),
+    no_expiry: bool = typer.Option(False, "--no-expiry", help="the share lasts until it is revoked or the instance is destroyed"),
     cline: bool = typer.Option(False, "--cline", help="the command also configures Cline Plan and Act on the other machine"),
     local_port: Optional[int] = typer.Option(None, "--local-port", min=1, max=65535, help="port on the other machine (default: the vLLM port)"),
     script: bool = typer.Option(False, "--script", help="print the readable script instead of the one-line command"),
-    revoke: bool = typer.Option(False, "--revoke", help="detach every key `share` has handed out for this deployment"),
+    to: Optional[str] = typer.Option(None, "--to", help="install on this ssh host directly; nothing is printed"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="write the script to this new file (mode 0600) instead of printing it"),
+    list_: bool = typer.Option(False, "--list", help="list this deployment's shares"),
+    status_: bool = typer.Option(False, "--status", help="report the health of sharing on this deployment; changes nothing"),
+    json_: bool = typer.Option(False, "--json", help="with --list, --status or --revoke: machine-readable output on stdout"),
+    revoke: Optional[str] = typer.Option(None, "--revoke", help="revoke one share by name or id; with no value, every share"),
+    revoke_all: bool = typer.Option(False, "--revoke-all", help="revoke every share of this deployment"),
+    rotate: Optional[str] = typer.Option(None, "--rotate", help="revoke this share and issue a new one in its place"),
+    public: bool = typer.Option(False, "--public", help="experimental: share the TLS endpoint instead of an SSH tunnel (needs `up --public`)"),
+    max_concurrent: Optional[int] = typer.Option(None, "--max-concurrent", min=1, help="requests this share may have in flight at once"),
+    rpm: Optional[int] = typer.Option(None, "--rpm", min=1, help="requests per minute for this share"),
+    max_requests: Optional[int] = typer.Option(None, "--max-requests", min=1, help="total requests this share may make"),
 ) -> None:
-    """Print a command that lets another machine use this deployment over its own SSH tunnel."""
+    """Give another machine its own, revocable access to this deployment."""
+    # `gpuctl share --revoke 1234567` used to mean "every share of 1234567".
+    if revoke and ref is None and revoke.isdigit() and state.find(int(revoke)) is not None:
+        ref, revoke, revoke_all = revoke, None, True
     dep = _need(ref)
-    if revoke:
-        shares = dep.notes.get(share_mod.NOTE) or []
-        kept = []
+
+    # Everything that can be wrong with the arguments is said before anything is touched.
+    modes = [m for m, on in (("--list", list_), ("--status", status_), ("--revoke", bool(revoke)),
+                             ("--revoke-all", revoke_all), ("--rotate", bool(rotate))) if on]
+    if len(modes) > 1:
+        _fail(f"{' and '.join(modes)} cannot be combined", 2)
+    creating = not modes or bool(rotate)
+    if json_ and creating:
+        _fail("--json goes with --list, --status, --revoke or --revoke-all", 2)
+    if not creating and any((name, ttl, no_expiry, cline, local_port, script, to, output, public,
+                             max_concurrent, rpm, max_requests)):
+        _fail(f"{modes[0]} takes no other options besides --json", 2)
+    seconds: Optional[float] = None
+    try:
+        if ttl and no_expiry:
+            raise share_mod.ShareError("--ttl and --no-expiry cannot be combined")
+        if name:
+            share_mod.check_name(name)
+        if creating and not no_expiry:
+            seconds = share_mod.parse_duration(ttl or share_mod.DEFAULT_TTL)
+        if to:
+            share_mod.check_host(to)
+        if sum(map(bool, (script, to, output))) > 1:
+            raise share_mod.ShareError("--script, --to and --output are different ways to deliver "
+                                       "the same share: pick one")
+        if public and (cline or local_port):
+            raise share_mod.ShareError("--public gives an HTTPS endpoint, not a tunnel: "
+                                       "--cline and --local-port do not apply")
+        if output is not None and (output.expanduser().exists() or output.expanduser().is_symlink()):
+            raise share_mod.ShareError(f"{output} already exists; choose another path or remove it first")
+    except share_mod.ShareError as exc:
+        _fail(str(exc), 2)
+
+    if status_:
         with _client() as c:
-            for entry in shares:
-                try:
-                    c.detach_ssh_key(dep.instance_id, entry["key_id"])
-                except (VastError, KeyError, TypeError) as exc:
-                    kept.append(entry)
-                    err.print(f"[yellow]could not detach a shared key:[/] {exc}")
-        if kept:
-            dep.notes[share_mod.NOTE] = kept
+            report = _share_status(c, dep)
+        if json_:
+            typer.echo(json.dumps(report, indent=2))
         else:
-            dep.notes.pop(share_mod.NOTE, None)
-        state.save(dep)
-        if kept:
-            _fail(f"{len(kept)} shared key(s) are still attached to instance {dep.instance_id}.")
-        console.print(f"[green]revoked[/] {len(shares)} shared key(s) on instance {dep.instance_id}. "
-                      "Vast removes them from the box within a minute; a tunnel that is "
-                      "already open stays up until it drops.")
-        console.print("[dim]The serving key is unchanged: it still opens the instance's public "
-                      "port until the instance is destroyed.[/]")
+            _print_share_status(report)
+        raise typer.Exit(1 if report["problems"] else 0)
+
+    if list_:
+        with _client() as c:
+            share_mod.sweep(dep)
+            dep = state.find(dep.instance_id) or dep
+            rows, gateway = _share_rows(c, dep)
+        if json_:
+            typer.echo(json.dumps({"instance_id": dep.instance_id, "gateway": gateway,
+                                   "shares": rows}, indent=2))
+        elif rows:
+            console.print(_share_table(rows))
+            if gateway != "ok":
+                err.print(f"[dim]gateway: {gateway}[/]")
+        else:
+            console.print(f"[dim]no shares on instance {dep.instance_id}.[/]")
         return
+
+    if revoke or revoke_all:
+        targets = share_mod.live(dep) if revoke_all else share_mod.find(dep, revoke or "")
+        if revoke and not targets:
+            known = ", ".join(share_mod.record_id(r) + (f" ({r['name']})" if r.get("name") else "")
+                              for r in share_mod.records(dep)) or "none"
+            _fail(f"instance {dep.instance_id} has no share called {revoke!r}. Shares: {known}")
+        with _client() as c:
+            try:
+                result = share_mod.revoke(c, dep, lambda: _share_gate(c, dep), targets,
+                                          everything=revoke_all and bool(dep.notes.get(share_mod.GATE)))
+            except VastError as exc:
+                _fail(f"could not reach Vast, so nothing is confirmed revoked: {exc}")
+        _report_revocation(dep, result, json_)
+        return
+
     if dep.kind != "chat":
         _fail(f"instance {dep.instance_id} serves an {dep.kind} model; `share` hands out a chat endpoint.")
+    limits = {key: value for key, value in (("concurrent", max_concurrent), ("rpm", rpm),
+                                            ("requests", max_requests)) if value}
     with _client() as c:
         inst = c.get_instance(dep.instance_id)
         if not inst:
             _fail(f"instance {dep.instance_id} is not on the account any more.")
-        target = ssh_target(inst)
-        if not target:
+        if not ssh_target(inst):
             _fail("no ssh endpoint yet — the instance is probably still loading.")
         snap = snapshot(c, dep)
         if snap.phase not in (Phase.SERVING, Phase.LINKED):
             _fail(f"instance {dep.instance_id} is '{snap.phase.value}', not serving yet ({snap.detail}).")
+        endpoint = ssh_at = None
+        if public:
+            endpoint = _published(inst, dep.notes.get("public_port"))
+            if not endpoint:
+                _fail(f"instance {dep.instance_id} has no public port. Rent with `gpuctl up … --public` "
+                      f"to be able to share an HTTPS endpoint; otherwise share the tunnel.")
+        else:
+            if not dep.notes.get(share_mod.SHARE_PORT):
+                _fail(share_mod.no_share_port(dep.instance_id))       # said before the box is touched
+            ssh_at = _published(inst, dep.notes.get(share_mod.SHARE_PORT))
+            if not ssh_at:
+                _fail(f"instance {dep.instance_id} asked for a share port, but Vast lists no "
+                      f"mapping for it yet. Try again in a moment.")
         try:
+            share_mod.sweep(dep)
+            gate = _share_gate(c, dep, inst)
+            dep = state.find(dep.instance_id) or dep
+            if rotate:
+                old = [r for r in share_mod.find(dep, rotate) if r in share_mod.live(dep)]
+                if not old:
+                    _fail(f"instance {dep.instance_id} has no live share called {rotate!r}.")
+                if not share_mod.revoke(c, dep, lambda: gate, old).complete:
+                    _fail(f"could not fully revoke {rotate}, so no replacement was issued. "
+                          f"Run `gpuctl share {dep.instance_id} --revoke {rotate}` to see why.")
+                err.print(f"[green]revoked[/] {rotate}; issuing its replacement.")
+                first = old[0]
+                name = name or first.get("name") or None
+                limits = limits or dict(first.get("limits") or {})
+                cline = cline or bool(first.get("cline"))
+                if not ttl and not no_expiry:
+                    left = None if first.get("expires_at") is None else first["expires_at"] - time.time()
+                    seconds = left if left is None or left > share_mod.MIN_TTL else share_mod.MIN_TTL
+                dep = state.find(dep.instance_id) or dep
             block, model_id = serving_provider(snap)
-            private_key, public_key = share_mod.new_keypair()
-            c.attach_ssh_key(dep.instance_id, share_mod.authorized_key(public_key, dep.port))
-            key_id = next((k.get("id") for k in c.instance_ssh_keys(dep.instance_id)
-                           if public_key in str(k.get("public_key") or "")), None)
+            made = share_mod.create(
+                dep, gate, name=name or "", ttl=seconds, block=block, model_id=model_id,
+                ssh_at=ssh_at, with_cline=cline, local_port=local_port, limits=limits,
+                public=endpoint)
+        except typer.Exit:
+            raise
         except (share_mod.ShareError, VastError, RuntimeError) as exc:
-            _fail(str(exc))
-    host, port = target
-    try:
-        text = share_mod.build_script(
-            instance_id=dep.instance_id, label=dep.gpu_label or dep.recipe,
-            ssh_host=host, ssh_port=port, remote_port=dep.port,
-            local_port=local_port or dep.port, private_key=private_key,
-            known_hosts=share_mod.host_keys(tunnel_mod.known_hosts_path(dep.instance_id), host, port),
-            block=block, model_id=model_id, with_cline=cline,
-        )
-    except share_mod.ShareError as exc:
-        _fail(str(exc))
-    dep.notes.setdefault(share_mod.NOTE, []).append(
-        {"key_id": key_id, "created_at": time.time(), "cline": cline})
-    state.save(dep)
-    # The command goes to stdout alone, so it can be piped: the rest is stderr.
-    typer.echo(text if script else share_mod.one_liner(text))
-    err.print(f"[green]shared[/] instance {dep.instance_id} ({model_id}). Run the command above on "
-              f"the other machine{', with Cline closed' if cline else ''}.")
-    err.print("[yellow]It contains credentials:[/] a new SSH key that can only forward port "
-              f"{dep.port} of this instance, and the serving key. Send it over a private channel.")
-    err.print(f"[dim]It stops working when the instance is destroyed, or after "
-              f"`gpuctl share {dep.instance_id} --revoke`.[/]")
-    if key_id is None:
-        err.print("[yellow]Vast did not list the new key, so --revoke cannot remove it.[/]")
+            _fail(share_mod.redact(str(exc), dep.serve_key))
+
+        record, delivered = made.record, "printed"
+        try:
+            if to:
+                code, said = share_mod.install_to(to, made.script)
+                said = share_mod.redact(said, made.token, dep.serve_key).strip()
+                if said:
+                    err.print(said, markup=False, highlight=False)
+                if code != 0:
+                    raise share_mod.ShareError(f"installing on {to} failed (ssh exit status {code})")
+                delivered = f"installed on {to}"
+            elif output is not None:
+                share_mod.write_private(output, made.script)
+                delivered = f"written to {output}"
+            else:
+                # The command goes to stdout alone, so it can be piped: the rest is stderr.
+                typer.echo(made.script if script else share_mod.one_liner(made.script))
+        except (share_mod.ShareError, OSError, KeyboardInterrupt) as exc:
+            # A share nobody received is not left live.
+            undone = share_mod.revoke(c, dep, lambda: gate, [record])
+            left = "The share was withdrawn." if undone.complete else (
+                f"The share could not be fully withdrawn; run `gpuctl share {dep.instance_id} "
+                f"--revoke {record['id']}`.")
+            why = "interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
+            _fail(f"{why}. {left}")
+
+    share_mod.audit("delivered", dep.instance_id, id=record["id"], name=record.get("name") or "",
+                    how="ssh" if to else "file" if output is not None else "stdout")
+    label = record["id"] + (f" ({record['name']})" if record.get("name") else "")
+    until = share_mod.iso(record["expires_at"]) or "the instance is destroyed (no expiry)"
+    err.print(f"[green]shared[/] instance {dep.instance_id} ({model_id}) as [bold]{label}[/], "
+              f"{delivered}. Good until {until}.")
+    for warning in made.warnings:
+        err.print(f"[yellow]note:[/] {warning}")
+    if public:
+        err.print("[yellow]It contains a credential:[/] a token of its own for the model, used "
+                  "over TLS with the certificate that travels with it.")
+        err.print("[yellow]--public is experimental:[/] the endpoint is open to the internet, its "
+                  "certificate lasts 90 days and is not renewed, and it has not been validated on "
+                  "a rented instance. See docs/GATEWAY.md.")
+    else:
+        how = ("itself checked against the instance's Vast log"
+               if tunnel_mod.trust(dep.instance_id) == tunnel_mod.VERIFIED
+               else "itself trusted on first use, not verified")
+        err.print(f"[yellow]It contains credentials:[/] a new SSH key that can only forward port "
+                  f"{share_mod.gate_port(dep)} of this instance, and a token of its own for the "
+                  f"model. Your serving key is not in it.")
+        kind, _, blob = made.host_key.partition(" ")
+        err.print(f"[dim]The other machine connects to a separate sshd on the box, for shares only, "
+                  f"and will accept only its host key: {kind} {tunnel_mod.fingerprint(blob)}. This "
+                  f"machine read that key from the box over its own ssh session ({how}).[/]")
+    if to:
+        err.print(f"[dim]Nothing was printed or written here. On {to}: "
+                  f"~/.gpuctl-share/{dep.instance_id}/share up|down.[/]")
+    elif output is not None:
+        err.print(f"[dim]Copy {output} to the other machine over a private channel, run "
+                  f"`bash {output.name}` there, then delete both copies.[/]")
+    else:
+        if sys.stdout.isatty():
+            err.print("[yellow]It is now in this terminal's scrollback[/], and pasting it into a "
+                      "shell puts it in that shell's history. `--to HOST` and `--output FILE` avoid both.")
+        if not public:
+            err.print(f"[dim]Run it on the other machine{', with Cline closed' if cline else ''}.[/]")
+    err.print(f"[dim]Take it back with `gpuctl share {dep.instance_id} --revoke {record['id']}`; "
+              f"see all with `gpuctl share {dep.instance_id} --list`.[/]")
 
 
 @app.command()
@@ -1551,13 +1909,17 @@ def _destroy(client: VastClient, dep: Deployment, reason: str = "manual") -> Non
         err.print(f"[yellow]destroy call failed:[/] {exc}")
     _restore_cline(dep)
     unlink_opencode(dep)
-    tunnel_mod.stop(dep)
+    tunnel_mod.stop(dep, forget=True)
     # Never leave Conductor pointing at a destroyed instance.
     try:
         if unlink_conductor(dep):
             console.print("[dim]reverted Conductor's model setting.[/]")
     except conductor_mod.ConductorError as exc:
         err.print(f"[yellow]could not revert Conductor:[/] {exc}")
+    # Every share's key, token and gateway lived on the box and went with it.
+    ended = share_mod.close_all(dep, reason)
+    if ended:
+        console.print(f"[dim]ended {ended} share(s) with the instance.[/]")
     dep.close(reason)
     state.save(dep)
 
@@ -1589,6 +1951,12 @@ def reap(
     stalled: bool = typer.Option(False, "--stalled", help="also destroy deployments that have hung"),
 ) -> None:
     """Destroy any tracked deployment past its TTL. Safe to run from cron."""
+    # Shares that ran out of time. The box stopped serving them at the deadline
+    # by itself; this only brings this machine's record up to date.
+    for dep in state.load_all():
+        cleared = share_mod.sweep(dep) if not dep.expired() else 0
+        if cleared:
+            console.print(f"[dim]{cleared} share(s) on {dep.instance_id} have expired.[/]")
     targets: list[tuple[Deployment, str]] = [
         (d, f"{_dur(time.time() - d.deadline)} past its TTL") for d in state.load_all() if d.expired()
     ]

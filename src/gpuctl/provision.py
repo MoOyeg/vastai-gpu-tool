@@ -4,12 +4,29 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from . import tunnel
 from .config import DEFAULT_TTL_HOURS
 from .recipes import Recipe
 from .state import Deployment, new_serve_key
 from .vast import VastClient, VastError
 
 ONSTART_LIMIT = 4048  # Vast rejects longer onstart payloads.
+GATE_OFFSET = 1       # the share gateway listens on loopback at the vLLM port + 1
+PUBLIC_OFFSET = 2     # and, for `--public`, with TLS at the vLLM port + 2
+SHARE_SSH_OFFSET = 3  # the share sshd, which the gateway runs only while a share exists
+GATE_PATH = "/opt/gpuctl/gate.py"
+
+
+def gate_port(port: int) -> int:
+    return port + GATE_OFFSET
+
+
+def public_port(port: int) -> int:
+    return port + PUBLIC_OFFSET
+
+
+def share_port(port: int) -> int:
+    return port + SHARE_SSH_OFFSET
 
 
 def search(
@@ -47,18 +64,27 @@ def offer_summary(offer: dict[str, Any]) -> dict[str, Any]:
 
 def build_env(
     *, port: int, serve_key: str, hf_token: str | None = None,
-    extra: dict[str, str] | None = None,
+    extra: dict[str, str] | None = None, public: bool = False,
 ) -> dict[str, str]:
     """Vast's env map doubles as the Docker run-options map.
 
-    A key of "-p 8000:8000" (value "1") is how a container port is requested;
+    A key of "-p 8002:8002" (value "1") is how a container port is requested;
     Vast then maps it to a random external port on the machine's public IP.
+    The vLLM port itself is never requested: it speaks plain HTTP, so it stays
+    on the box's loopback and is reached over SSH. One port is always
+    requested, for the sshd that `gpuctl share` runs for other machines: a
+    container's ports are fixed when it is created, so it cannot be added the
+    day a share is wanted. Nothing listens on it until a share exists.
+    `public` asks for one more, the share gateway's TLS listener, likewise
+    silent until a public share is made.
     """
     env: dict[str, str] = {
-        f"-p {port}:{port}": "1",
         "VLLM_API_KEY": serve_key,
         "HF_HUB_ENABLE_HF_TRANSFER": "1",
+        f"-p {share_port(port)}:{share_port(port)}": "1",
     }
+    if public:
+        env[f"-p {public_port(port)}:{public_port(port)}"] = "1"
     if hf_token:
         env["HF_TOKEN"] = hf_token
     if extra:
@@ -75,7 +101,7 @@ def build_onstart(recipe: Recipe, *, port: int, extra_args: list[str] | None = N
     args = [
         "vllm", "serve", recipe.model,
         *recipe.omni_args,
-        "--host", "0.0.0.0",
+        "--host", "127.0.0.1",
         "--port", str(port),
         "--served-model-name", recipe.served_name,
         "--api-key", '"$VLLM_API_KEY"',
@@ -90,6 +116,12 @@ def build_onstart(recipe: Recipe, *, port: int, extra_args: list[str] | None = N
             "export HF_HOME=/workspace/hf",
             'mkdir -p "$HF_HOME" /var/log',
             "touch /var/log/vllm.log",
+            # The box says which SSH host keys are its own. gpuctl reads this
+            # back through Vast's API and pins it before it first connects.
+            "for f in /etc/ssh/ssh_host_*_key.pub; do [ -r \"$f\" ] && "
+            f"echo \"{tunnel.HOSTKEY_MARK} $(cat \"$f\")\"; done",
+            # After a restart the share gateway comes back with the container.
+            f"[ -f {GATE_PATH} ] && python3 {GATE_PATH} start >/dev/null 2>&1",
             f"echo \"[gpuctl] serving {recipe.model} on :{port}\" | tee -a /var/log/vllm.log",
             "nvidia-smi --query-gpu=name,memory.total --format=csv | tee -a /var/log/vllm.log",
             " ".join(args) + " 2>&1 | tee -a /var/log/vllm.log",
@@ -114,13 +146,14 @@ def launch(
     extra_args: list[str] | None = None,
     label: str | None = None,
     image: str | None = None,
+    public: bool = False,
 ) -> Deployment:
     offer_id = int(offer["id"])
     serve_key = new_serve_key()
     # A recipe may pin its own image; only fall back to the default if it did not.
     image = image or recipe.image
     env = build_env(port=port, serve_key=serve_key, hf_token=hf_token,
-                    extra=recipe.extra_env)
+                    extra=recipe.extra_env, public=public)
     onstart = build_onstart(recipe, port=port, extra_args=extra_args)
     label = label or f"gpuctl/{recipe.key}"
 
@@ -158,5 +191,8 @@ def launch(
             "disk_gb": disk_gb,
             "image": image,
             "kind": recipe.kind,
+            tunnel.BIND: tunnel.LOOPBACK,
+            "share_port": share_port(port),
+            **({"public_port": public_port(port)} if public else {}),
         },
     )

@@ -18,8 +18,13 @@ gpuctl-cline = "gpuctl.cline:main"
 dev = ["pytest>=8.0"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# tests/live rents a GPU and is never collected unless it is named: see tests/README.md.
+testpaths = ["tests/unit", "tests/integration"]
 addopts = "-q"
+markers = [
+    "integration: starts real local processes on loopback (the gateway; sshd where noted)",
+    "live: rents a Vast.ai instance and costs money; needs GPUCTL_LIVE=1",
+]
 
 [build-system]
 requires = ["hatchling"]
