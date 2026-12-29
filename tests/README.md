@@ -7,7 +7,7 @@ directories. The third rents a GPU and is never run unless asked for by name.
 | | directory | what runs | needs | time |
 |---|---|---|---|---|
 | Unit | `tests/unit/` | Functions and the CLI in-process. Vast, ssh and the network are faked. | Python only. | 336 tests, about 20 s |
-| Local integration | `tests/integration/` | The real gateway as its own process, driven by the real `gpuctl share` command, on loopback. One module uses the real OpenSSH `sshd` and `ssh`. | `bash`; `openssl` for one test; `sshd`, `ssh` and `ssh-keygen` for one module. Each is skipped where its tool is missing. | 121 tests, about 4 min |
+| Local integration | `tests/integration/` | The real gateway as its own process, driven by the real `gpuctl share` command, on loopback. One module uses the real OpenSSH `sshd` and `ssh`. | `bash`; `openssl` for one test; `sshd`, `ssh` and `ssh-keygen` for one module. Each is skipped where its tool is missing. | 126 tests, about 4 min |
 | Live | `tests/live/` | The real command against a rented Vast.ai instance. **Costs money.** | `VAST_API_KEY`, `GPUCTL_LIVE=1`, and the account owner's decision to run it. | 60 to 90 min |
 
 ```bash

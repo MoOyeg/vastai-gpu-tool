@@ -1450,6 +1450,7 @@ def share(
     no_expiry: bool = typer.Option(False, "--no-expiry", help="the share lasts until it is revoked or the instance is destroyed"),
     cline: bool = typer.Option(False, "--cline", help="the command also configures Cline Plan and Act on the other machine"),
     local_port: Optional[int] = typer.Option(None, "--local-port", min=1, max=65535, help="port on the other machine (default: the vLLM port)"),
+    as_base64: bool = typer.Option(False, "--base64", help="print one Base64 command to paste on the recipient machine (default)"),
     script: bool = typer.Option(False, "--script", help="print the readable script instead of the one-line command"),
     to: Optional[str] = typer.Option(None, "--to", help="install on this ssh host directly; nothing is printed"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="write the script to this new file (mode 0600) instead of printing it"),
@@ -1478,7 +1479,7 @@ def share(
     creating = not modes or bool(rotate)
     if json_ and creating:
         _fail("--json goes with --list, --status, --revoke or --revoke-all", 2)
-    if not creating and any((name, ttl, no_expiry, cline, local_port, script, to, output, public,
+    if not creating and any((name, ttl, no_expiry, cline, local_port, as_base64, script, to, output, public,
                              max_concurrent, rpm, max_requests)):
         _fail(f"{modes[0]} takes no other options besides --json", 2)
     seconds: Optional[float] = None
@@ -1491,9 +1492,8 @@ def share(
             seconds = share_mod.parse_duration(ttl or share_mod.DEFAULT_TTL)
         if to:
             share_mod.check_host(to)
-        if sum(map(bool, (script, to, output))) > 1:
-            raise share_mod.ShareError("--script, --to and --output are different ways to deliver "
-                                       "the same share: pick one")
+        if sum(map(bool, (as_base64, script, to, output))) > 1:
+            raise share_mod.ShareError("pick one delivery method: --base64, --script, --to or --output")
         if public and (cline or local_port):
             raise share_mod.ShareError("--public gives an HTTPS endpoint, not a tunnel: "
                                        "--cline and --local-port do not apply")

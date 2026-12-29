@@ -282,8 +282,9 @@ def test_a_share_gets_its_own_token_and_key_and_never_the_owners(world):
     assert [e["event"] for e in world.events()] == ["created", "delivered"]
 
 
-def test_the_default_is_one_line_and_expiry_can_be_set_or_switched_off(world):
-    line = invoke("share", "42").stdout.strip()
+@pytest.mark.parametrize("delivery", [(), ("--base64",)])
+def test_base64_delivery_is_one_line_with_optional_expiry(world, delivery):
+    line = invoke("share", "42", *delivery).stdout.strip()
     assert "\n" not in line and line.endswith("| base64 --decode | gunzip | bash")
     token, text = creds(line)
     assert f'PORT="${{GPUCTL_LOCAL_PORT:-{world.model.server_address[1]}}}"' in text
@@ -659,6 +660,8 @@ def test_to_installs_over_ssh_and_a_failed_install_withdraws_the_share(world, mo
 @pytest.mark.parametrize("args,message", [
     (["--ttl", "soon"], "cannot read"), (["--ttl", "10s"], "at least a minute"),
     (["--ttl", "8h", "--no-expiry"], "cannot be combined"), (["--name", "a b"], "cannot be a share name"),
+    (["--base64", "--to", "h"], "pick one"), (["--base64", "--output", "x.sh"], "pick one"),
+    (["--base64", "--script"], "pick one"), (["--status", "--base64"], "takes no other options"),
     (["--to", "-oProxyCommand=x"], "not an ssh host"), (["--to", "h", "--script"], "pick one"),
     (["--output", "x.sh", "--to", "h"], "pick one"), (["--json"], "--json goes with"),
     (["--public", "--cline"], "do not apply"), (["--list", "--revoke-all"], "cannot be combined"),

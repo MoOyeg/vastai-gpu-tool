@@ -40,16 +40,23 @@ the image pull and the 57 GB weight download, at $1.17 to $1.38 an hour.
 
 ```bash
 # 2. Give a second machine its own access for eight hours.
-uv run gpuctl share 1234567 --name laptop --to laptop --cline
+uv run gpuctl share 1234567 --name laptop --base64 --cline
 ```
 
-`--to` runs the setup on that ssh host directly, with Cline closed there. It
-needs only `ssh` on that machine (and `python3` for `--cline`), opens the same
-`http://127.0.0.1:8000/v1`, and configures its Cline. The share has an SSH key
-and a model token of its own, neither of them yours, and both stop working
-when it expires or is revoked. Without `--to`, `share` prints one line to
-paste instead. Sharing has passed local tests only so far: see
-[Share with another machine](#share-with-another-machine).
+`--base64` prints one line, `echo … | base64 --decode | gunzip | bash`. Send
+it to the other machine over a private channel and paste it into a terminal
+there, with Cline closed. It opens the same `http://127.0.0.1:8000/v1` and
+configures that machine's Cline. The other machine needs `bash`, `base64`,
+`gunzip` and `ssh` (and `python3` for `--cline`), and neither gpuctl nor a
+Vast account.
+
+The line carries the share's credentials and Base64 hides nothing, so treat it
+like a password. They are an SSH key and a model token of the share's own,
+neither of them yours, and both stop working when the share expires or is
+revoked. If the other machine is an ssh host of yours, `--to HOST` in place of
+`--base64` runs the setup there directly and prints nothing. See
+[Share with another machine](#share-with-another-machine) for the other ways
+to deliver a share and for what has been tested.
 
 ```bash
 # 3. When you are done.
@@ -543,7 +550,7 @@ of its own.
 > covered, what it found, and what it did not exercise.
 
 ```bash
-gpuctl share 1234567 --name laptop --ttl 8h          # one line to paste on the other machine
+gpuctl share 1234567 --name laptop --ttl 8h --base64  # one line to paste on the other machine
 gpuctl share 1234567 --name laptop --to laptop --cline   # or install it there over ssh
 gpuctl share 1234567 --name desktop --ttl 7d --output ./share.sh   # or a 0600 file
 gpuctl share 1234567 --list                          # id, name, created, expires, status, last used
@@ -553,6 +560,17 @@ gpuctl share 1234567 --revoke laptop                 # by name or id
 gpuctl share 1234567 --revoke-all                    # plain --revoke still means this
 gpuctl share 1234567 --rotate laptop                 # revoke it and issue a replacement
 ```
+
+**Sharing by copy and paste.** If the two machines cannot SSH to each other,
+run the `--base64` example above on the owner machine. This is also the default
+when you omit delivery options. Add `--cline` if the recipient uses Cline.
+Send only the complete line from `echo` through `| bash` over a private channel.
+Base64 is reversible and the line contains credentials. The recipient should
+only run commands from a trusted sender.
+
+Paste the line into a terminal on the recipient machine. It needs `base64`,
+`gunzip`, `bash`, `ssh` and network access to the instance's share port.
+Neither `gpuctl` nor a Vast account is needed there.
 
 Run on the other machine, the command opens `http://127.0.0.1:8000/v1` and
 prints the model id. With `--cline` it also points Cline's Plan and Act at it,
@@ -630,7 +648,7 @@ The command is a credential until it expires. In order of preference:
 - **`--output FILE`** writes the script to a new `0600` file, atomically, and
   refuses to overwrite. Copy it over a private channel, run `bash FILE`, then
   delete both copies.
-- **Printing** (the default one-liner, or `--script` for the readable form)
+- **Printing** (`--base64` for the default one-liner, or `--script` for the readable form)
   puts it in your terminal scrollback, and pasting it puts it in that shell's
   history. gpuctl says so. The command goes to stdout alone and every note to
   stderr, so it can be piped.
@@ -1019,7 +1037,7 @@ committed defaults instead of your personal ones.
 ## Tests
 
 ```bash
-uv run --group dev pytest              # unit + local integration: 457 tests, about 4 minutes
+uv run --group dev pytest              # unit + local integration: 462 tests, about 4 minutes
 uv run --group dev pytest tests/unit   # unit only: 336 tests, seconds
 ```
 
